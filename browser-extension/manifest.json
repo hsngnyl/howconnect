@@ -1,0 +1,29 @@
+{
+  "manifest_version": 3,
+  "name": "HowConnect — Otomatik Sosyal Bağlantı İndeksleyici",
+  "version": "1.0.0",
+  "description": "Kullanıcının açık rızasıyla LinkedIn, Instagram, X ve Facebook bağlantılarını dosya indirmeden otomatik olarak HowConnect ağına indeksler.",
+  "permissions": [
+    "cookies",
+    "tabs",
+    "scripting",
+    "storage"
+  ],
+  "host_permissions": [
+    "https://www.linkedin.com/*",
+    "https://www.instagram.com/*",
+    "https://x.com/*",
+    "https://twitter.com/*",
+    "https://www.facebook.com/*",
+    "https://*.trycloudflare.com/*",
+    "http://localhost:*/*",
+    "http://127.0.0.1:*/*"
+  ],
+  "action": {
+    "default_popup": "popup.html",
+    "default_title": "HowConnect Sosyal Senkronizasyon"
+  },
+  "background": {
+    "service_worker": "background.js"
+  }
+}

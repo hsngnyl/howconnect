@@ -1,0 +1,185 @@
+<!DOCTYPE html>
+<html lang="tr">
+<head>
+  <meta charset="UTF-8" />
+  <title>HowConnect Sosyal Senkronizasyon</title>
+  <style>
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    body {
+      width: 360px;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      background: #0f172a;
+      color: #f8fafc;
+      padding: 16px;
+    }
+    .header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      margin-bottom: 12px;
+      padding-bottom: 10px;
+      border-bottom: 1px solid #1e293b;
+    }
+    .title { font-size: 14px; font-weight: 700; color: #fff; }
+    .subtitle { font-size: 11px; color: #94a3b8; margin-top: 2px; }
+    .badge {
+      font-size: 10px;
+      padding: 2px 8px;
+      border-radius: 999px;
+      font-weight: 600;
+    }
+    .badge-ok { background: rgba(16, 185, 129, 0.2); color: #6ee7b7; }
+    .badge-off { background: #1e293b; color: #94a3b8; }
+    .card {
+      background: #1e293b;
+      border: 1px solid #334155;
+      border-radius: 10px;
+      padding: 10px;
+      margin-bottom: 10px;
+    }
+    .platform-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 7px 4px;
+      border-bottom: 1px solid #334155;
+    }
+    .platform-row:last-child { border-bottom: none; }
+    .platform-left {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      font-size: 12px;
+      font-weight: 600;
+    }
+    .login-link {
+      font-size: 10px;
+      color: #818cf8;
+      text-decoration: none;
+    }
+    .login-link:hover { text-decoration: underline; }
+    .consent {
+      display: flex;
+      align-items: flex-start;
+      gap: 8px;
+      font-size: 11px;
+      color: #cbd5e1;
+      line-height: 1.4;
+      margin-bottom: 12px;
+      cursor: pointer;
+    }
+    .btn {
+      width: 100%;
+      background: #4f46e5;
+      color: #fff;
+      border: none;
+      border-radius: 8px;
+      padding: 10px;
+      font-size: 12px;
+      font-weight: 600;
+      cursor: pointer;
+      transition: background 0.15s;
+    }
+    .btn:hover { background: #6366f1; }
+    .btn:disabled { opacity: 0.45; cursor: not-allowed; }
+    .config-toggle {
+      font-size: 11px;
+      color: #94a3b8;
+      background: none;
+      border: none;
+      cursor: pointer;
+      margin-top: 8px;
+      text-decoration: underline;
+    }
+    .config-box {
+      display: none;
+      margin-top: 8px;
+    }
+    .config-box.open { display: block; }
+    .input {
+      width: 100%;
+      background: #020617;
+      border: 1px solid #334155;
+      color: #fff;
+      border-radius: 6px;
+      padding: 6px 8px;
+      font-size: 11px;
+      margin-bottom: 6px;
+    }
+    .log-box {
+      margin-top: 10px;
+      background: #020617;
+      border: 1px solid #1e293b;
+      border-radius: 8px;
+      padding: 8px;
+      font-size: 11px;
+      color: #cbd5e1;
+      max-height: 140px;
+      overflow-y: auto;
+      line-height: 1.45;
+      white-space: pre-wrap;
+    }
+  </style>
+</head>
+<body>
+  <div class="header">
+    <div>
+      <div class="title">HowConnect Otomatik Sync</div>
+      <div class="subtitle" id="userLabel">Hesap kontrol ediliyor...</div>
+    </div>
+    <span class="badge badge-ok" id="statusBadge">Hazır</span>
+  </div>
+
+  <div class="card" id="platformsCard">
+    <div class="platform-row">
+      <label class="platform-left">
+        <input type="checkbox" value="linkedin" class="plat-check" checked />
+        <span>LinkedIn</span>
+      </label>
+      <span id="state-linkedin" class="badge badge-off">Kontrol...</span>
+    </div>
+    <div class="platform-row">
+      <label class="platform-left">
+        <input type="checkbox" value="instagram" class="plat-check" checked />
+        <span>Instagram</span>
+      </label>
+      <span id="state-instagram" class="badge badge-off">Kontrol...</span>
+    </div>
+    <div class="platform-row">
+      <label class="platform-left">
+        <input type="checkbox" value="x" class="plat-check" />
+        <span>X (Twitter)</span>
+      </label>
+      <span id="state-x" class="badge badge-off">Kontrol...</span>
+    </div>
+    <div class="platform-row">
+      <label class="platform-left">
+        <input type="checkbox" value="facebook" class="plat-check" />
+        <span>Facebook</span>
+      </label>
+      <span id="state-facebook" class="badge badge-off">Kontrol...</span>
+    </div>
+  </div>
+
+  <label class="consent">
+    <input type="checkbox" id="consentCheck" />
+    <span>
+      Açık rızamla, bu tarayıcıdaki açık sosyal medya oturumlarımdan bağlantı listemin otomatik olarak çekilip HowConnect ağıma indekslenmesini onaylıyorum. Şifre paylaşılmaz.
+    </span>
+  </label>
+
+  <button id="syncBtn" class="btn" disabled>Seçili Hesapları Otomatik İndeksle</button>
+
+  <button id="toggleConfig" class="config-toggle">Sunucu & Anahtar Ayarları</button>
+  <div id="configBox" class="config-box card">
+    <input id="serverUrlInput" class="input" placeholder="Sunucu URL (ör. https://...trycloudflare.com)" />
+    <input id="syncTokenInput" class="input" type="password" placeholder="HowConnect Sync Token" />
+    <button id="saveConfigBtn" class="btn" style="padding: 6px; font-size: 11px;">Ayarları Kaydet</button>
+  </div>
+
+  <div id="logBox" class="log-box">Hazır. Bağlı olduğunuz sosyal medya hesaplarını seçip onay kutusunu işaretleyin.</div>
+
+  <script src="config.js"></script>
+  <script src="popup.js"></script>
+</body>
+</html>
