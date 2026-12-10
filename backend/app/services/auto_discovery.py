@@ -10,6 +10,7 @@ from typing import Any
 
 import httpx
 
+from app.core.config import settings
 from app.core.database import SessionLocal
 from app.models.entities import Connection, Profile, ProfileType, RelationshipType
 from app.repositories.graph_repository import graph_repo
@@ -242,7 +243,7 @@ class AutonomousDiscoveryEngine:
     """
 
     def __init__(self) -> None:
-        self.enabled: bool = True
+        self.enabled: bool = settings.AUTO_DISCOVERY_ENABLED
         self.running: bool = False
         self.stop_requested: bool = False
         self.interval_minutes: int = int(os.getenv("AUTO_DISCOVERY_INTERVAL_MINUTES", "5"))
@@ -2127,13 +2128,24 @@ class AutonomousDiscoveryEngine:
                         run_avatars += a
 
                     # 8) Aynı isim-soyisim + ülke + şehir + dil eşleşmelerini otomatik birleştir
+                    # Ana asyncio event loop'u dondurmamak için iş parçacığında çalıştırılır
                     if self.auto_merge_enabled and not self.stop_requested:
                         self.current_platform = "entity_resolution"
                         self.current_task = "Aynı kişiler (İsim + Ülke + Şehir + Dil) otomatik eşleştiriliyor..."
-                        merge_res = auto_merge_matching_profiles(db)
+
+                        def _run_merge_and_rebuild() -> dict[str, Any]:
+                            merge_db = SessionLocal()
+                            try:
+                                res = auto_merge_matching_profiles(merge_db)
+                                if res.get("merged_count", 0) > 0:
+                                    graph_repo.rebuild_from_session(merge_db)
+                                return res
+                            finally:
+                                merge_db.close()
+
+                        merge_res = await asyncio.to_thread(_run_merge_and_rebuild)
                         run_merged = merge_res.get("merged_count", 0)
                         if run_merged > 0:
-                            graph_repo.rebuild_from_db(db.query(Profile).all(), db.query(Connection).all())
                             for m_item in merge_res.get("merges", []):
                                 self._record_discovery_item(
                                     full_name=m_item["primary_name"],

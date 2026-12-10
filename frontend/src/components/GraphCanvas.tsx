@@ -34,8 +34,41 @@ export const GraphCanvas: React.FC<GraphCanvasProps> = ({
 }) => {
   const [viewMode, setViewMode] = useState<'graph' | 'map'>('graph');
   const [inspectedNode, setInspectedNode] = useState<any | null>(null);
+  const [memberMapSnapshot, setMemberMapSnapshot] = useState<GraphSnapshot | null>(null);
+  const [localAdminMapSnapshot, setLocalAdminMapSnapshot] = useState<GraphSnapshot | null>(null);
+  const [memberMapLoading, setMemberMapLoading] = useState(false);
+  const [mapError, setMapError] = useState<string | null>(null);
   const containerRef = useRef<HTMLDivElement | null>(null);
   const cyRef = useRef<cytoscape.Core | null>(null);
+
+  const loadGlobalMapForView = () => {
+    setMapError(null);
+    setMemberMapLoading(true);
+    const req = isAdminMode ? api.getAdminGlobalMap() : api.getMemberGlobalMap();
+    req
+      .then((res) => {
+        if (isAdminMode) {
+          setLocalAdminMapSnapshot(res);
+        } else {
+          setMemberMapSnapshot(res);
+        }
+      })
+      .catch((err: any) => {
+        setMapError(err?.message || 'Küresel harita verisi yüklenemedi.');
+      })
+      .finally(() => setMemberMapLoading(false));
+  };
+
+  useEffect(() => {
+    if (viewMode !== 'map') return;
+    if (isAdminMode) {
+      if (!adminMapSnapshot && !localAdminMapSnapshot && !memberMapLoading) {
+        loadGlobalMapForView();
+      }
+    } else if (!memberMapSnapshot && !memberMapLoading) {
+      loadGlobalMapForView();
+    }
+  }, [viewMode, isAdminMode, adminMapSnapshot, localAdminMapSnapshot, memberMapSnapshot]);
 
   const handleNodeTap = async (nodeId: string) => {
     if (onSelectNode) onSelectNode(nodeId);
@@ -65,30 +98,47 @@ export const GraphCanvas: React.FC<GraphCanvasProps> = ({
     const useClusterColors = Boolean(isAdminMode && adminNetworkData);
 
     const elements: cytoscape.ElementDefinition[] = [
-      ...activeGraph.nodes.map((n: any) => ({
-        data: {
-          id: n.id,
-          label: n.full_name,
-          subtitle: n.company || n.job_title || '',
-          profile_type: n.profile_type,
-          is_self: n.is_self ? 'yes' : 'no',
-          is_notable: n.is_notable ? 'yes' : 'no',
-          is_hub: n.is_hub ? 'yes' : 'no',
-          is_own_network: n.is_own_network === false ? 'no' : 'yes',
-          cluster_color: n.cluster_color || '#4f46e5',
-          highlighted: highlightedNodeIds.has(n.id) ? 'yes' : 'no',
-        },
-      })),
+      ...activeGraph.nodes.map((n: any) => {
+        const deg = typeof n.connection_degree === 'number'
+          ? n.connection_degree
+          : n.is_self
+          ? 0
+          : n.is_own_network === false
+          ? 4
+          : 1;
+        const isMasked = !useClusterColors && (Boolean(n.is_masked) || deg >= 4);
+        return {
+          data: {
+            id: n.id,
+            label: isMasked ? '' : n.full_name || '',
+            subtitle: isMasked ? '' : n.company || n.job_title || '',
+            profile_type: n.profile_type,
+            is_self: n.is_self ? 'yes' : 'no',
+            is_notable: n.is_notable ? 'yes' : 'no',
+            is_hub: n.is_hub ? 'yes' : 'no',
+            is_own_network: n.is_own_network === false ? 'no' : 'yes',
+            connection_degree: String(Math.min(4, Math.max(0, deg))),
+            cluster_color: n.cluster_color || '#4f46e5',
+            highlighted: highlightedNodeIds.has(n.id) ? 'yes' : 'no',
+          },
+        };
+      }),
       ...activeGraph.edges.map((e: any, idx: number) => {
         const isHl = highlightedEdgeKeys.has(`${e.source}__${e.target}`);
+        const edgeDeg = typeof e.connection_degree === 'number'
+          ? Math.min(4, Math.max(1, e.connection_degree))
+          : e.is_own_network === false
+          ? 4
+          : 1;
         return {
           data: {
             id: `e_${idx}_${e.source}_${e.target}`,
             source: e.source,
             target: e.target,
             warmth: e.warmth_score,
-            label: useClusterColors || e.is_own_network === false ? '' : `${Math.round(e.warmth_score)}`,
+            label: useClusterColors || edgeDeg > 1 ? '' : `${Math.round(e.warmth_score)}`,
             is_own_network: e.is_own_network === false ? 'no' : 'yes',
+            connection_degree: String(edgeDeg),
             cluster_color: e.cluster_color || '#475569',
             highlighted: isHl ? 'yes' : 'no',
           },
@@ -146,17 +196,46 @@ export const GraphCanvas: React.FC<GraphCanvasProps> = ({
             ]
           : [
               {
-                selector: 'node[profile_type = "REGISTERED"]',
+                selector: 'node[connection_degree = "1"]',
                 style: {
-                  'background-color': '#4f46e5',
-                  'border-color': '#818cf8',
+                  'background-color': '#10b981',
+                  'border-color': '#6ee7b7',
+                  width: 36,
+                  height: 36,
+                },
+              },
+              {
+                selector: 'node[connection_degree = "2"]',
+                style: {
+                  'background-color': '#3b82f6',
+                  'border-color': '#93c5fd',
+                  width: 32,
+                  height: 32,
+                },
+              },
+              {
+                selector: 'node[connection_degree = "3"]',
+                style: {
+                  'background-color': '#f59e0b',
+                  'border-color': '#fcd34d',
+                  width: 28,
+                  height: 28,
+                },
+              },
+              {
+                selector: 'node[connection_degree = "4"]',
+                style: {
+                  'background-color': '#64748b',
+                  'border-color': '#94a3b8',
+                  width: 22,
+                  height: 22,
+                  opacity: 0.45,
+                  'text-opacity': 0,
                 },
               },
               {
                 selector: 'node[profile_type = "SHADOW"]',
                 style: {
-                  'background-color': '#78350f',
-                  'border-color': '#f59e0b',
                   'border-style': 'dashed' as const,
                 },
               },
@@ -203,8 +282,8 @@ export const GraphCanvas: React.FC<GraphCanvasProps> = ({
         {
           selector: 'node[highlighted = "yes"]',
           style: {
-            'background-color': '#10b981',
-            'border-color': '#6ee7b7',
+            'background-color': '#ec4899',
+            'border-color': '#fbcfe8',
             'border-width': 4,
             width: 44,
             height: 44,
@@ -227,10 +306,39 @@ export const GraphCanvas: React.FC<GraphCanvasProps> = ({
             'text-background-padding': '2px',
           },
         },
+        ...(!useClusterColors
+          ? [
+              {
+                selector: 'edge[connection_degree = "1"]',
+                style: {
+                  'line-color': '#10b981',
+                  width: 2.4,
+                  opacity: 0.85,
+                },
+              },
+              {
+                selector: 'edge[connection_degree = "2"]',
+                style: {
+                  'line-color': '#3b82f6',
+                  width: 1.9,
+                  opacity: 0.65,
+                },
+              },
+              {
+                selector: 'edge[connection_degree = "3"]',
+                style: {
+                  'line-color': '#f59e0b',
+                  width: 1.5,
+                  opacity: 0.5,
+                },
+              },
+            ]
+          : []),
         {
           selector: 'edge[is_own_network = "no"]',
           style: {
-            width: 1.3,
+            width: 1.2,
+            'line-color': '#64748b',
             opacity: 0.22,
             'line-style': 'dashed' as const,
           },
@@ -239,9 +347,9 @@ export const GraphCanvas: React.FC<GraphCanvasProps> = ({
           selector: 'edge[highlighted = "yes"]',
           style: {
             width: 4.5,
-            'line-color': '#10b981',
+            'line-color': '#ec4899',
             opacity: 1,
-            color: '#6ee7b7',
+            color: '#fbcfe8',
             'font-size': '11px',
           },
         },
@@ -270,6 +378,16 @@ export const GraphCanvas: React.FC<GraphCanvasProps> = ({
 
   return (
     <div className="relative h-full w-full min-h-[600px] rounded-xl border border-slate-800 bg-slate-900/70 overflow-hidden">
+      {/* Normal Kullanıcı Sistem Toplam İndeks Özeti (Graf görünümünde) */}
+      {!isAdminMode && viewMode === 'graph' && snapshot && (snapshot.total_profiles || 0) > 0 && (
+        <div className="pointer-events-none absolute top-3 left-3 z-20 flex flex-wrap items-center gap-1.5">
+          <span className="inline-flex items-center gap-1.5 rounded-full border border-emerald-500/40 bg-slate-950/90 px-3 py-1 text-[11px] text-slate-200 shadow">
+            Sistemde: <strong className="text-white">{(snapshot.total_profiles || 0).toLocaleString('tr-TR')}</strong> kişi •{' '}
+            <strong className="text-white">{(snapshot.total_connections || 0).toLocaleString('tr-TR')}</strong> bağlantı
+          </span>
+        </div>
+      )}
+
       {/* Yönetici Tüm Ağlar İzleme Çubuğu (Graf görünümünde) */}
       {isAdminMode && viewMode === 'graph' && adminNetworkData && (
         <div className="absolute top-3 left-3 z-20 flex flex-wrap items-center gap-1.5 max-w-[62%]">
@@ -357,13 +475,36 @@ export const GraphCanvas: React.FC<GraphCanvasProps> = ({
       </div>
 
       {viewMode === 'graph' ? (
-        <div ref={containerRef} className="h-full w-full min-h-[600px]" />
+        <div key="graph-view" ref={containerRef} className="h-full w-full min-h-[600px]" />
       ) : (
-        <WorldMapCanvas
-          snapshot={isAdminMode && adminMapSnapshot ? adminMapSnapshot : snapshot}
-          highlightedPath={highlightedPath}
-          onSelectNode={handleNodeTap}
-        />
+        <div key="map-view" className="relative h-full w-full min-h-[600px]">
+          {memberMapLoading && (
+            <div className="absolute inset-0 z-30 flex items-center justify-center bg-slate-950/80 text-xs text-slate-300">
+              Tüm küresel bağlantılar haritaya yükleniyor...
+            </div>
+          )}
+          {mapError && !memberMapLoading && (
+            <div className="absolute top-14 left-1/2 -translate-x-1/2 z-30 flex items-center gap-3 rounded-xl border border-rose-500/40 bg-rose-950/90 px-4 py-2 text-xs text-rose-100 shadow-xl">
+              <span>{mapError}</span>
+              <button
+                type="button"
+                onClick={loadGlobalMapForView}
+                className="rounded-md bg-rose-600 hover:bg-rose-500 px-2.5 py-1 text-[11px] font-semibold text-white"
+              >
+                Tekrar Dene
+              </button>
+            </div>
+          )}
+          <WorldMapCanvas
+            snapshot={
+              isAdminMode
+                ? adminMapSnapshot || localAdminMapSnapshot || snapshot
+                : memberMapSnapshot || snapshot
+            }
+            highlightedPath={highlightedPath}
+            onSelectNode={handleNodeTap}
+          />
+        </div>
       )}
 
       {/* Yönetici Kişi İzleme Kartı */}
@@ -423,7 +564,7 @@ export const GraphCanvas: React.FC<GraphCanvasProps> = ({
       )}
 
       {/* Ortak Renk Açıklaması */}
-      <div className="pointer-events-none absolute bottom-3 left-3 flex flex-wrap gap-3 rounded-lg bg-slate-950/85 px-3 py-2 text-xs text-slate-300 border border-slate-800">
+      <div className="pointer-events-none absolute bottom-3 left-3 z-20 flex flex-wrap gap-3 rounded-lg bg-slate-950/85 px-3 py-2 text-xs text-slate-300 border border-slate-800">
         {isAdminMode && adminNetworkData ? (
           <>
             <span className="flex items-center gap-1.5">
@@ -436,7 +577,7 @@ export const GraphCanvas: React.FC<GraphCanvasProps> = ({
               <span className="h-3 w-3 rounded-full bg-slate-600 border border-dashed border-slate-300 inline-block" /> Gölge Profil
             </span>
             <span className="flex items-center gap-1.5">
-              <span className="h-3 w-3 rounded-full bg-emerald-500 border border-emerald-200 inline-block" /> Seçili Köprü Yolu
+              <span className="h-3 w-3 rounded-full bg-pink-500 border border-pink-200 inline-block" /> Seçili Köprü Yolu
             </span>
           </>
         ) : (
@@ -445,16 +586,19 @@ export const GraphCanvas: React.FC<GraphCanvasProps> = ({
               <span className="h-3 w-3 rounded-full bg-cyan-500 border border-cyan-200 inline-block" /> Ben
             </span>
             <span className="flex items-center gap-1.5">
-              <span className="h-3 w-3 rounded-full bg-indigo-600 border border-indigo-400 inline-block" /> Doğrulanmış Üye
+              <span className="h-3 w-3 rounded-full bg-emerald-500 border border-emerald-200 inline-block" /> 1. Derece (Doğrudan)
             </span>
             <span className="flex items-center gap-1.5">
-              <span className="h-3 w-3 rounded-full bg-amber-900 border border-dashed border-amber-400 inline-block" /> Gölge Profil
+              <span className="h-3 w-3 rounded-full bg-blue-500 border border-blue-200 inline-block" /> 2. Derece
             </span>
             <span className="flex items-center gap-1.5">
-              <span className="h-3 w-3 rounded-full bg-indigo-500/35 border border-indigo-400/50 inline-block" /> Diğer Ağlar / Köprüler (Bağlantısız)
+              <span className="h-3 w-3 rounded-full bg-amber-500 border border-amber-200 inline-block" /> 3. Derece
             </span>
             <span className="flex items-center gap-1.5">
-              <span className="h-3 w-3 rounded-full bg-emerald-500 border border-emerald-200 inline-block" /> Seçili Köprü Yolu
+              <span className="h-3 w-3 rounded-full bg-slate-500/70 border border-slate-400 inline-block" /> 4+ Uzak (İsimsiz)
+            </span>
+            <span className="flex items-center gap-1.5">
+              <span className="h-3 w-3 rounded-full bg-pink-500 border border-pink-200 inline-block" /> Seçili Köprü Yolu
             </span>
           </>
         )}

@@ -42,9 +42,12 @@ export const AdminPanel: React.FC = () => {
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
 
-  // İndekslenen kişiler gezgini
+  // İndekslenen kişiler & bağlantılar gezgini
+  const [indexedSubMode, setIndexedSubMode] = useState<'profiles' | 'connections'>('profiles');
   const [searchQ, setSearchQ] = useState('');
   const [typeFilter, setTypeFilter] = useState<'ALL' | 'REGISTERED' | 'SHADOW'>('ALL');
+  const [platformFilter, setPlatformFilter] = useState('');
+  const [sortFilter, setSortFilter] = useState<'newest' | 'connections_desc' | 'name_asc'>('newest');
   const [ownerFilter, setOwnerFilter] = useState<string>('');
   const [hasLocationOnly, setHasLocationOnly] = useState(false);
   const [page, setPage] = useState(1);
@@ -52,13 +55,23 @@ export const AdminPanel: React.FC = () => {
   const [indexedLoading, setIndexedLoading] = useState(false);
   const [selectedIds, setSelectedIds] = useState<string[]>([]);
 
+  // İndekslenen bağlantılar (köprü kenarları) gezgini
+  const [connSearchQ, setConnSearchQ] = useState('');
+  const [connPlatformFilter, setConnPlatformFilter] = useState('');
+  const [connRelFilter, setConnRelFilter] = useState('');
+  const [connPage, setConnPage] = useState(1);
+  const [connectionsData, setConnectionsData] = useState<any | null>(null);
+  const [connectionsLoading, setConnectionsLoading] = useState(false);
+
   // İnceleme & Düzenleme modalı
   const [inspectDetail, setInspectDetail] = useState<any | null>(null);
+  const [inspectConnSearch, setInspectConnSearch] = useState('');
   const [editForm, setEditForm] = useState<any | null>(null);
   const [savingEdit, setSavingEdit] = useState(false);
 
   // Global Dünya Haritası & Zamanlayıcı & Otonom Keşif
   const [globalMap, setGlobalMap] = useState<GraphSnapshot | null>(null);
+  const [globalMapLoading, setGlobalMapLoading] = useState(false);
   const [schedulerStatus, setSchedulerStatus] = useState<any | null>(null);
   const [runningSweep, setRunningSweep] = useState(false);
   const [discoveryStatus, setDiscoveryStatus] = useState<any | null>(null);
@@ -216,15 +229,19 @@ export const AdminPanel: React.FC = () => {
     pType = typeFilter,
     ownerId = ownerFilter,
     locOnly = hasLocationOnly,
-    pg = page
+    pg = page,
+    plat = platformFilter,
+    srt = sortFilter
   ) => {
     setIndexedLoading(true);
     try {
       const res = await api.listAdminIndexedProfiles({
         q,
         profile_type: pType,
+        platform: plat || undefined,
         owner_id: ownerId || undefined,
         has_location: locOnly,
+        sort: srt,
         page: pg,
         limit: 100,
       });
@@ -236,19 +253,46 @@ export const AdminPanel: React.FC = () => {
     }
   };
 
+  const loadConnections = async (
+    q = connSearchQ,
+    plat = connPlatformFilter,
+    rel = connRelFilter,
+    pg = connPage
+  ) => {
+    setConnectionsLoading(true);
+    try {
+      const res = await api.listAdminIndexedConnections({
+        q,
+        platform: plat || undefined,
+        relationship_type: rel || undefined,
+        page: pg,
+        limit: 100,
+      });
+      setConnectionsData(res);
+    } catch (err: any) {
+      setError(err.message);
+    } finally {
+      setConnectionsLoading(false);
+    }
+  };
+
   const viewMemberIndexed = (memberId: string) => {
     setOwnerFilter(memberId);
     setPage(1);
+    setIndexedSubMode('profiles');
     setSubTab('indexed');
-    loadIndexed(searchQ, typeFilter, memberId, hasLocationOnly, 1);
+    loadIndexed(searchQ, typeFilter, memberId, hasLocationOnly, 1, platformFilter, sortFilter);
   };
 
-  const loadGlobalMap = async () => {
+  const loadGlobalMap = async (refresh = false) => {
+    setGlobalMapLoading(true);
     try {
-      const res = await api.getAdminGlobalMap();
+      const res = await api.getAdminGlobalMap(refresh);
       setGlobalMap(res);
-    } catch {
-      // yoksay
+    } catch (err: any) {
+      setError(err?.message || 'Küresel harita yüklenemedi.');
+    } finally {
+      setGlobalMapLoading(false);
     }
   };
 
@@ -271,6 +315,8 @@ export const AdminPanel: React.FC = () => {
     if (wasDiscoveryRunningRef.current && !isRunning) {
       api.getAdminOverview().then((o) => setData(o)).catch(() => {});
       if (subTab === 'indexed') loadIndexed();
+      if (subTab === 'map') loadGlobalMap(true);
+      else setGlobalMap(null);
     }
     wasDiscoveryRunningRef.current = isRunning;
 
@@ -291,6 +337,7 @@ export const AdminPanel: React.FC = () => {
 
   const openInspect = async (profileId: string) => {
     const res = await api.inspectAdminProfile(profileId);
+    setInspectConnSearch('');
     setInspectDetail(res);
     setEditForm({
       full_name: res.profile.full_name || '',
@@ -1308,12 +1355,50 @@ export const AdminPanel: React.FC = () => {
 
           {/* Arama, Filtre ve Seçili 2 Kişiyi Birleştir Çubuğu */}
           <div className="rounded-xl border border-slate-800 bg-slate-900/70 p-4 space-y-3">
+            <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-800 pb-3">
+              <div className="flex items-center gap-1 rounded-lg border border-slate-800 bg-slate-950 p-1">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setIndexedSubMode('profiles');
+                    if (!indexedData) loadIndexed();
+                  }}
+                  className={`px-3 py-1 rounded-md text-xs font-medium transition ${
+                    indexedSubMode === 'profiles'
+                      ? 'bg-amber-600 text-white'
+                      : 'text-slate-400 hover:text-white'
+                  }`}
+                >
+                  Kişiler / Profiller ({s.total_indexed_profiles?.toLocaleString('tr-TR')})
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setIndexedSubMode('connections');
+                    if (!connectionsData) loadConnections();
+                  }}
+                  className={`px-3 py-1 rounded-md text-xs font-medium transition ${
+                    indexedSubMode === 'connections'
+                      ? 'bg-cyan-600 text-white'
+                      : 'text-slate-400 hover:text-white'
+                  }`}
+                >
+                  Bağlantılar / Köprüler ({s.total_connections?.toLocaleString('tr-TR')})
+                </button>
+              </div>
+              <div className="text-[11px] text-slate-400">
+                İndekslenen tüm kişi ve köprü kenarlarının ayrıntılarını buradan inceleyebilirsiniz.
+              </div>
+            </div>
+
+            {indexedSubMode === 'profiles' && (
+            <>
             <div className="flex flex-wrap items-center justify-between gap-2">
               <form
                 onSubmit={(e) => {
                   e.preventDefault();
                   setPage(1);
-                  loadIndexed(searchQ, typeFilter, ownerFilter, hasLocationOnly, 1);
+                  loadIndexed(searchQ, typeFilter, ownerFilter, hasLocationOnly, 1, platformFilter, sortFilter);
                 }}
                 className="flex flex-wrap items-center gap-2 flex-1"
               >
@@ -1332,7 +1417,7 @@ export const AdminPanel: React.FC = () => {
                     const next = e.target.value;
                     setOwnerFilter(next);
                     setPage(1);
-                    loadIndexed(searchQ, typeFilter, next, hasLocationOnly, 1);
+                    loadIndexed(searchQ, typeFilter, next, hasLocationOnly, 1, platformFilter, sortFilter);
                   }}
                   className="rounded-lg border border-slate-700 bg-slate-950 px-3 py-1.5 text-xs text-white"
                 >
@@ -1349,13 +1434,47 @@ export const AdminPanel: React.FC = () => {
                     const next = e.target.value as 'ALL' | 'REGISTERED' | 'SHADOW';
                     setTypeFilter(next);
                     setPage(1);
-                    loadIndexed(searchQ, next, ownerFilter, hasLocationOnly, 1);
+                    loadIndexed(searchQ, next, ownerFilter, hasLocationOnly, 1, platformFilter, sortFilter);
                   }}
                   className="rounded-lg border border-slate-700 bg-slate-950 px-3 py-1.5 text-xs text-white"
                 >
                   <option value="ALL">Tüm Profiller</option>
                   <option value="REGISTERED">Yalnızca Kayıtlı Üyeler</option>
                   <option value="SHADOW">Yalnızca Gölge Profiller</option>
+                </select>
+                <select
+                  value={platformFilter}
+                  onChange={(e) => {
+                    const next = e.target.value;
+                    setPlatformFilter(next);
+                    setPage(1);
+                    loadIndexed(searchQ, typeFilter, ownerFilter, hasLocationOnly, 1, next, sortFilter);
+                  }}
+                  className="rounded-lg border border-slate-700 bg-slate-950 px-3 py-1.5 text-xs text-white"
+                >
+                  <option value="">Tüm Platformlar</option>
+                  <option value="linkedin">LinkedIn</option>
+                  <option value="instagram">Instagram</option>
+                  <option value="x">X / Twitter</option>
+                  <option value="facebook">Facebook</option>
+                  <option value="bluesky">Bluesky</option>
+                  <option value="github">GitHub</option>
+                  <option value="mastodon">Mastodon</option>
+                  <option value="manual">Manuel</option>
+                </select>
+                <select
+                  value={sortFilter}
+                  onChange={(e) => {
+                    const next = e.target.value as 'newest' | 'connections_desc' | 'name_asc';
+                    setSortFilter(next);
+                    setPage(1);
+                    loadIndexed(searchQ, typeFilter, ownerFilter, hasLocationOnly, 1, platformFilter, next);
+                  }}
+                  className="rounded-lg border border-slate-700 bg-slate-950 px-3 py-1.5 text-xs text-white"
+                >
+                  <option value="newest">En Yeni</option>
+                  <option value="connections_desc">En Çok Bağlantılı</option>
+                  <option value="name_asc">Ada Göre (A-Z)</option>
                 </select>
                 <label className="flex items-center gap-1.5 text-xs text-slate-300 cursor-pointer px-2">
                   <input
@@ -1365,7 +1484,7 @@ export const AdminPanel: React.FC = () => {
                       const next = e.target.checked;
                       setHasLocationOnly(next);
                       setPage(1);
-                      loadIndexed(searchQ, typeFilter, ownerFilter, next, 1);
+                      loadIndexed(searchQ, typeFilter, ownerFilter, next, 1, platformFilter, sortFilter);
                     }}
                   />
                   Konumu Olanlar
@@ -1524,7 +1643,7 @@ export const AdminPanel: React.FC = () => {
             {indexedData && indexedData.total > 0 && (
               <div className="flex items-center justify-between pt-2 border-t border-slate-800 text-xs text-slate-400">
                 <span>
-                  Toplam <strong className="text-white">{indexedData.total}</strong> kişi (Sayfa {page} /{' '}
+                  Toplam <strong className="text-white">{indexedData.total.toLocaleString('tr-TR')}</strong> kişi (Sayfa {page} /{' '}
                   {Math.max(1, Math.ceil(indexedData.total / 100))})
                 </span>
                 <div className="flex items-center gap-2">
@@ -1534,7 +1653,7 @@ export const AdminPanel: React.FC = () => {
                     onClick={() => {
                       const prev = Math.max(1, page - 1);
                       setPage(prev);
-                      loadIndexed(searchQ, typeFilter, ownerFilter, hasLocationOnly, prev);
+                      loadIndexed(searchQ, typeFilter, ownerFilter, hasLocationOnly, prev, platformFilter, sortFilter);
                     }}
                     className="rounded border border-slate-700 px-2.5 py-1 text-slate-200 disabled:opacity-40"
                   >
@@ -1546,13 +1665,186 @@ export const AdminPanel: React.FC = () => {
                     onClick={() => {
                       const next = page + 1;
                       setPage(next);
-                      loadIndexed(searchQ, typeFilter, ownerFilter, hasLocationOnly, next);
+                      loadIndexed(searchQ, typeFilter, ownerFilter, hasLocationOnly, next, platformFilter, sortFilter);
                     }}
                     className="rounded border border-slate-700 px-2.5 py-1 text-slate-200 disabled:opacity-40"
                   >
                     Sonraki →
                   </button>
                 </div>
+              </div>
+            )}
+            </>
+            )}
+
+            {indexedSubMode === 'connections' && (
+              <div className="space-y-3">
+                <form
+                  onSubmit={(e) => {
+                    e.preventDefault();
+                    setConnPage(1);
+                    loadConnections(connSearchQ, connPlatformFilter, connRelFilter, 1);
+                  }}
+                  className="flex flex-wrap items-center gap-2"
+                >
+                  <div className="relative flex-1 min-w-[220px]">
+                    <Search className="w-3.5 h-3.5 text-slate-400 absolute left-3 top-2.5" />
+                    <input
+                      value={connSearchQ}
+                      onChange={(e) => setConnSearchQ(e.target.value)}
+                      placeholder="Kaynak/hedef kişi adı, şehir, şirket veya not ara..."
+                      className="w-full rounded-lg border border-slate-700 bg-slate-950 pl-8 pr-3 py-1.5 text-xs text-white"
+                    />
+                  </div>
+                  <select
+                    value={connPlatformFilter}
+                    onChange={(e) => {
+                      const next = e.target.value;
+                      setConnPlatformFilter(next);
+                      setConnPage(1);
+                      loadConnections(connSearchQ, next, connRelFilter, 1);
+                    }}
+                    className="rounded-lg border border-slate-700 bg-slate-950 px-3 py-1.5 text-xs text-white"
+                  >
+                    <option value="">Tüm Platformlar</option>
+                    <option value="linkedin">LinkedIn</option>
+                    <option value="instagram">Instagram</option>
+                    <option value="x">X / Twitter</option>
+                    <option value="facebook">Facebook</option>
+                    <option value="bluesky">Bluesky</option>
+                    <option value="github">GitHub</option>
+                    <option value="mastodon">Mastodon</option>
+                    <option value="manual">Manuel</option>
+                  </select>
+                  <select
+                    value={connRelFilter}
+                    onChange={(e) => {
+                      const next = e.target.value;
+                      setConnRelFilter(next);
+                      setConnPage(1);
+                      loadConnections(connSearchQ, connPlatformFilter, next, 1);
+                    }}
+                    className="rounded-lg border border-slate-700 bg-slate-950 px-3 py-1.5 text-xs text-white"
+                  >
+                    <option value="">Tüm İlişki Türleri</option>
+                    <option value="FAMILY">Aile (FAMILY)</option>
+                    <option value="CLOSE_FRIEND">Yakın Arkadaş (CLOSE_FRIEND)</option>
+                    <option value="FRIEND">Arkadaş (FRIEND)</option>
+                    <option value="COLLEAGUE">İş Arkadaşı (COLLEAGUE)</option>
+                    <option value="SCHOOLMATE">Okul Arkadaşı (SCHOOLMATE)</option>
+                    <option value="ACQUAINTANCE">Tanıdık (ACQUAINTANCE)</option>
+                    <option value="FOLLOWER">Takipçi (FOLLOWER)</option>
+                  </select>
+                  <button
+                    type="submit"
+                    className="rounded-lg bg-cyan-600 hover:bg-cyan-500 px-3.5 py-1.5 text-xs font-semibold text-white"
+                  >
+                    Ara
+                  </button>
+                </form>
+
+                {connectionsLoading ? (
+                  <div className="text-xs text-slate-400 py-4">İndekslenen bağlantılar yükleniyor...</div>
+                ) : (
+                  <div className="overflow-x-auto max-h-[540px] overflow-y-auto">
+                    <table className="w-full text-left text-xs">
+                      <thead className="sticky top-0 bg-slate-900">
+                        <tr className="border-b border-slate-800 text-slate-400">
+                          <th className="py-2 pr-3">Kaynak Kişi</th>
+                          <th className="py-2 pr-3">Hedef Kişi</th>
+                          <th className="py-2 pr-3">Platformlar</th>
+                          <th className="py-2 pr-3">İlişki &amp; Güç</th>
+                          <th className="py-2 pr-3">Not / Kaynak</th>
+                          <th className="py-2">Tarih</th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-slate-800/70">
+                        {(connectionsData?.items || []).map((c: any) => (
+                          <tr key={c.id} className="hover:bg-slate-950/60">
+                            <td className="py-2 pr-3">
+                              <button
+                                type="button"
+                                onClick={() => openInspect(c.source.id)}
+                                className="font-semibold text-indigo-300 hover:underline text-left"
+                              >
+                                {c.source.full_name}
+                              </button>
+                              <div className="text-[10px] text-slate-500">
+                                {[c.source.city, c.source.country, c.source.company].filter(Boolean).join(' • ') || '—'}
+                              </div>
+                            </td>
+                            <td className="py-2 pr-3">
+                              <button
+                                type="button"
+                                onClick={() => openInspect(c.target.id)}
+                                className="font-semibold text-emerald-300 hover:underline text-left"
+                              >
+                                {c.target.full_name}
+                              </button>
+                              <div className="text-[10px] text-slate-500">
+                                {[c.target.city, c.target.country, c.target.company].filter(Boolean).join(' • ') || '—'}
+                              </div>
+                            </td>
+                            <td className="py-2 pr-3">
+                              <div className="flex flex-wrap gap-1">
+                                {(c.platforms || []).map((pl: string) => (
+                                  <span key={pl} className="rounded bg-slate-800 px-1.5 py-0.5 text-[10px] text-cyan-300">
+                                    {pl}
+                                  </span>
+                                ))}
+                              </div>
+                            </td>
+                            <td className="py-2 pr-3">
+                              <div className="text-slate-200">{c.relationship_type}</div>
+                              <div className="text-[10px] text-emerald-400">Güç: {c.base_strength}</div>
+                            </td>
+                            <td className="py-2 pr-3 text-slate-400 max-w-[220px] truncate" title={c.notes || ''}>
+                              {c.notes || '—'}
+                            </td>
+                            <td className="py-2 text-[11px] text-slate-400 whitespace-nowrap">
+                              {c.created_at ? new Date(c.created_at).toLocaleString('tr-TR') : '—'}
+                            </td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+                )}
+
+                {connectionsData && connectionsData.total > 0 && (
+                  <div className="flex items-center justify-between pt-2 border-t border-slate-800 text-xs text-slate-400">
+                    <span>
+                      Toplam <strong className="text-white">{connectionsData.total.toLocaleString('tr-TR')}</strong> bağlantı (Sayfa {connPage} /{' '}
+                      {Math.max(1, Math.ceil(connectionsData.total / 100))})
+                    </span>
+                    <div className="flex items-center gap-2">
+                      <button
+                        type="button"
+                        disabled={connPage <= 1}
+                        onClick={() => {
+                          const prev = Math.max(1, connPage - 1);
+                          setConnPage(prev);
+                          loadConnections(connSearchQ, connPlatformFilter, connRelFilter, prev);
+                        }}
+                        className="rounded border border-slate-700 px-2.5 py-1 text-slate-200 disabled:opacity-40"
+                      >
+                        ← Önceki
+                      </button>
+                      <button
+                        type="button"
+                        disabled={connPage * 100 >= connectionsData.total}
+                        onClick={() => {
+                          const next = connPage + 1;
+                          setConnPage(next);
+                          loadConnections(connSearchQ, connPlatformFilter, connRelFilter, next);
+                        }}
+                        className="rounded border border-slate-700 px-2.5 py-1 text-slate-200 disabled:opacity-40"
+                      >
+                        Sonraki →
+                      </button>
+                    </div>
+                  </div>
+                )}
               </div>
             )}
           </div>
@@ -1573,11 +1865,25 @@ export const AdminPanel: React.FC = () => {
                 <Globe2 className="w-4 h-4 text-emerald-400" /> İndekslenen Tüm Kişilerin Küresel Haritası
               </div>
               <p className="text-xs text-slate-400">
-                Sistemde indekslenen tüm kayıtlı üyeler ve gölge profiller yaşadıkları ülke ve şehre göre haritada gösterilir. Bir kişiye tıklayarak detaylarını inceleyebilirsiniz.
+                Sistemde indekslenen tüm kayıtlı üyeler ve gölge profiller (100.000+ ölçek, limitsiz) yaşadıkları ülke ve şehre göre haritada gösterilir. Bir kişiye tıklayarak detaylarını inceleyebilirsiniz.
               </p>
             </div>
+            <button
+              type="button"
+              onClick={() => loadGlobalMap(true)}
+              disabled={globalMapLoading}
+              className="inline-flex items-center gap-1.5 rounded-lg border border-emerald-500/40 bg-emerald-950/50 hover:bg-emerald-900/60 px-3 py-1.5 text-xs text-emerald-200 disabled:opacity-50"
+            >
+              <RefreshCw className={`w-3.5 h-3.5 ${globalMapLoading ? 'animate-spin' : ''}`} />
+              {globalMapLoading ? 'Yükleniyor...' : 'Haritayı Yenile'}
+            </button>
           </div>
-          <div className="h-[640px] rounded-xl overflow-hidden border border-slate-800">
+          <div className="relative h-[640px] rounded-xl overflow-hidden border border-slate-800">
+            {globalMapLoading && (
+              <div className="absolute inset-0 z-30 flex items-center justify-center bg-slate-950/80 text-xs text-slate-300">
+                Tüm indekslenen kişiler ve bağlantılar haritaya yükleniyor...
+              </div>
+            )}
             <WorldMapCanvas
               snapshot={globalMap}
               highlightedPath={null}
@@ -1718,33 +2024,132 @@ export const AdminPanel: React.FC = () => {
                 </div>
               </form>
 
+              {/* Tüm Profil Meta Verileri & Sosyal Hesaplar */}
+              <div className="rounded-xl border border-slate-800 bg-slate-950/60 p-3.5 grid grid-cols-1 sm:grid-cols-2 gap-3 text-[11px]">
+                <div className="space-y-1">
+                  <div className="text-slate-400 font-semibold">Kimlik &amp; Sistem Bilgileri</div>
+                  <div className="text-slate-300">
+                    Kullanıcı Adı: <span className="text-white">{inspectDetail.profile.username || '—'}</span>
+                  </div>
+                  <div className="text-slate-300">
+                    E-posta: <span className="text-white">{inspectDetail.profile.email || '—'}</span>
+                  </div>
+                  <div className="text-slate-300">
+                    Üniversite: <span className="text-white">{inspectDetail.profile.university || '—'}</span>
+                  </div>
+                  <div className="text-slate-300">
+                    Ekleyen: <span className="text-white">{inspectDetail.profile.created_by_name || '—'}</span>
+                  </div>
+                  <div className="text-slate-300">
+                    Oluşturulma:{' '}
+                    <span className="text-white">
+                      {inspectDetail.profile.created_at
+                        ? new Date(inspectDetail.profile.created_at).toLocaleString('tr-TR')
+                        : '—'}
+                    </span>
+                  </div>
+                  {inspectDetail.profile.updated_at && (
+                    <div className="text-slate-300">
+                      Güncelleme:{' '}
+                      <span className="text-white">
+                        {new Date(inspectDetail.profile.updated_at).toLocaleString('tr-TR')}
+                      </span>
+                    </div>
+                  )}
+                </div>
+                <div className="space-y-1.5">
+                  <div className="text-slate-400 font-semibold">Sosyal Hesaplar &amp; Gizlilik</div>
+                  <div className="flex flex-wrap gap-1">
+                    {Object.entries(inspectDetail.profile.social_handles || {})
+                      .filter(([, v]) => Boolean(v))
+                      .map(([plat, val]) => (
+                        <span
+                          key={plat}
+                          className="rounded bg-slate-800 px-2 py-0.5 text-[10px] text-cyan-300"
+                        >
+                          {plat}: {String(val)}
+                        </span>
+                      ))}
+                    {Object.entries(inspectDetail.profile.social_handles || {}).filter(([, v]) => Boolean(v)).length ===
+                      0 && <span className="text-slate-500">Sosyal hesap kaydı yok</span>}
+                  </div>
+                  <div className="text-slate-300 pt-1">
+                    Yol Görünürlüğü:{' '}
+                    <span className="text-white">
+                      {inspectDetail.profile.allow_path_visibility ? 'Açık' : 'Kapalı'}
+                    </span>{' '}
+                    • Tanıştırma İzni:{' '}
+                    <span className="text-white">
+                      {inspectDetail.profile.allow_intro_requests ? 'Açık' : 'Kapalı'}
+                    </span>
+                  </div>
+                  <div className="text-slate-300">
+                    Açık Rıza:{' '}
+                    <span className="text-white">
+                      {inspectDetail.profile.consent_graph_processing ? 'Onaylı' : 'Yok / Gölge'}
+                    </span>
+                  </div>
+                </div>
+              </div>
+
               {/* Bağlantı Listesi */}
               <div className="rounded-xl border border-slate-800 bg-slate-950/70 p-4 space-y-2">
-                <div className="text-xs font-semibold text-white">
-                  Bu Kişinin Bağlantıları ({inspectDetail.connections.length})
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="text-xs font-semibold text-white">
+                    Bu Kişinin Bağlantıları ({inspectDetail.connections.length})
+                  </div>
+                  {inspectDetail.connections.length > 5 && (
+                    <input
+                      type="text"
+                      value={inspectConnSearch}
+                      onChange={(e) => setInspectConnSearch(e.target.value)}
+                      placeholder="Bağlantılarda ara..."
+                      className="rounded-md border border-slate-700 bg-slate-900 px-2.5 py-1 text-[11px] text-white w-48"
+                    />
+                  )}
                 </div>
-                <div className="divide-y divide-slate-800 max-h-56 overflow-y-auto">
-                  {inspectDetail.connections.map((c: any) => (
-                    <div key={c.connection_id} className="py-2 flex items-center justify-between text-xs">
-                      <div>
-                        <button
-                          type="button"
-                          onClick={() => openInspect(c.other_id)}
-                          className="font-semibold text-indigo-300 hover:underline"
-                        >
-                          {c.full_name}
-                        </button>
-                        <div className="text-[11px] text-slate-400">
-                          {[c.company, c.city, c.country].filter(Boolean).join(' • ')} • Platformlar:{' '}
-                          {c.platforms.join(', ')}
+                <div className="divide-y divide-slate-800 max-h-64 overflow-y-auto">
+                  {inspectDetail.connections
+                    .filter((c: any) => {
+                      const q = inspectConnSearch.trim().toLowerCase();
+                      if (!q) return true;
+                      return `${c.full_name} ${c.company || ''} ${c.city || ''} ${c.country || ''} ${c.notes || ''} ${(c.platforms || []).join(' ')}`
+                        .toLowerCase()
+                        .includes(q);
+                    })
+                    .map((c: any) => (
+                      <div key={c.connection_id} className="py-2 flex items-center justify-between gap-2 text-xs">
+                        <div className="min-w-0">
+                          <button
+                            type="button"
+                            onClick={() => openInspect(c.other_id)}
+                            className="font-semibold text-indigo-300 hover:underline"
+                          >
+                            {c.full_name}
+                          </button>
+                          <div className="text-[11px] text-slate-400">
+                            {[c.job_title, c.company, c.city, c.country].filter(Boolean).join(' • ')} • Platformlar:{' '}
+                            {(c.platforms || []).join(', ')}
+                          </div>
+                          {c.notes && (
+                            <div className="text-[10px] text-slate-500 truncate max-w-md" title={c.notes}>
+                              Not: {c.notes}
+                            </div>
+                          )}
+                        </div>
+                        <div className="text-right text-[11px] shrink-0">
+                          <div className="text-emerald-300 font-semibold">
+                            Sıcaklık: {c.warmth_score} (Güç: {c.base_strength ?? '—'})
+                          </div>
+                          <div className="text-slate-500">{c.relationship_type}</div>
+                          {c.created_at && (
+                            <div className="text-[10px] text-slate-600">
+                              {new Date(c.created_at).toLocaleDateString('tr-TR')}
+                            </div>
+                          )}
                         </div>
                       </div>
-                      <div className="text-right text-[11px]">
-                        <div className="text-emerald-300 font-semibold">Sıcaklık: {c.warmth_score}</div>
-                        <div className="text-slate-500">{c.relationship_type}</div>
-                      </div>
-                    </div>
-                  ))}
+                    ))}
                   {inspectDetail.connections.length === 0 && (
                     <div className="text-xs text-slate-500 py-2">Henüz bağlantı kaydı yok.</div>
                   )}

@@ -29,7 +29,10 @@ def record_event(
         metadata_json=metadata or {},
     )
     db.add(ev)
-    db.commit()
+    try:
+        db.commit()
+    except Exception:
+        db.rollback()
 
 
 def seed_analytics_if_empty(db: Session) -> None:

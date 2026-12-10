@@ -13,6 +13,14 @@ export function setToken(token: string | null) {
   }
 }
 
+export class ApiError extends Error {
+  status: number;
+  constructor(message: string, status: number) {
+    super(message);
+    this.status = status;
+  }
+}
+
 async function request<T>(path: string, options: RequestInit = {}): Promise<T> {
   const token = getToken();
   const headers: Record<string, string> = {
@@ -25,14 +33,33 @@ async function request<T>(path: string, options: RequestInit = {}): Promise<T> {
     headers['Authorization'] = `Bearer ${token}`;
   }
 
-  const res = await fetch(`${API_BASE}${path}`, {
-    ...options,
-    headers,
-  });
+  let res: Response;
+  try {
+    res = await fetch(`${API_BASE}${path}`, {
+      ...options,
+      headers,
+    });
+  } catch {
+    throw new ApiError(
+      'Sunucuya ulaşılamıyor. Backend servisinin çalıştığından emin olun.',
+      0
+    );
+  }
 
   if (!res.ok) {
-    const err = await res.json().catch(() => ({ detail: 'Beklenmeyen bir hata oluştu.' }));
-    throw new Error(err.detail || `HTTP ${res.status}`);
+    let detail: string | null = null;
+    try {
+      const err = await res.json();
+      if (err && typeof err.detail === 'string') {
+        detail = err.detail;
+      }
+    } catch {
+      // Boş gövde veya HTML/düz metin proxy hatası (ör. backend kapalıyken 500/502/503)
+    }
+    if (!detail && [500, 502, 503, 504].includes(res.status)) {
+      detail = 'Sunucuya ulaşılamıyor (Backend servisi çalışmıyor veya yeniden başlıyor olabilir).';
+    }
+    throw new ApiError(detail || `HTTP ${res.status}`, res.status);
   }
   return res.json();
 }
@@ -87,6 +114,7 @@ export const api = {
   getStats: () => request<any>('/graph/stats'),
 
   getEgoGraph: (depth = 2) => request<any>(`/graph/ego?depth=${depth}`),
+  getMemberGlobalMap: () => request<any>('/graph/global-map?compact=true'),
 
   searchProfiles: (q: string) =>
     request<any[]>(`/graph/profiles?q=${encodeURIComponent(q)}`),
@@ -336,8 +364,10 @@ export const api = {
     q?: string;
     profile_type?: 'ALL' | 'REGISTERED' | 'SHADOW';
     country?: string;
+    platform?: string;
     owner_id?: string;
     has_location?: boolean;
+    sort?: 'newest' | 'connections_desc' | 'name_asc';
     page?: number;
     limit?: number;
   }) => {
@@ -345,11 +375,29 @@ export const api = {
     if (params.q) qs.set('q', params.q);
     if (params.profile_type) qs.set('profile_type', params.profile_type);
     if (params.country) qs.set('country', params.country);
+    if (params.platform) qs.set('platform', params.platform);
     if (params.owner_id) qs.set('owner_id', params.owner_id);
     if (params.has_location) qs.set('has_location', 'true');
+    if (params.sort) qs.set('sort', params.sort);
     if (params.page) qs.set('page', String(params.page));
     if (params.limit) qs.set('limit', String(params.limit));
     return request<any>(`/admin/indexed-profiles?${qs.toString()}`);
+  },
+
+  listAdminIndexedConnections: (params: {
+    q?: string;
+    platform?: string;
+    relationship_type?: string;
+    page?: number;
+    limit?: number;
+  }) => {
+    const qs = new URLSearchParams();
+    if (params.q) qs.set('q', params.q);
+    if (params.platform) qs.set('platform', params.platform);
+    if (params.relationship_type) qs.set('relationship_type', params.relationship_type);
+    if (params.page) qs.set('page', String(params.page));
+    if (params.limit) qs.set('limit', String(params.limit));
+    return request<any>(`/admin/indexed-connections?${qs.toString()}`);
   },
 
   inspectAdminProfile: (profileId: string) =>
@@ -370,7 +418,8 @@ export const api = {
   deleteAdminProfile: (profileId: string) =>
     request<any>(`/admin/indexed-profiles/${profileId}`, { method: 'DELETE' }),
 
-  getAdminGlobalMap: () => request<any>('/admin/global-map'),
+  getAdminGlobalMap: (refresh = false) =>
+    request<any>(`/admin/global-map?compact=true${refresh ? '&refresh=true' : ''}`),
 
   getAdminGlobalNetwork: (clusterId?: number | null, maxNodes = 220) => {
     const qs = new URLSearchParams({ max_nodes: String(maxNodes) });

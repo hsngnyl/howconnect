@@ -1,6 +1,10 @@
 from collections import Counter
+import gzip
+import json
+import threading
+import time
 from typing import Optional
-from fastapi import APIRouter, Depends, HTTPException, Query
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
 from sqlalchemy.orm import Session
 
 from app.api.deps import get_current_user
@@ -16,6 +20,7 @@ from app.models.schemas import (
 )
 from app.repositories.graph_repository import graph_repo
 from app.services.analytics import record_event
+from app.services.map_snapshot import build_compact_global_map_json, build_global_map_snapshot
 
 router = APIRouter(prefix="/graph", tags=["Graf Arama & Keşif"])
 
@@ -29,7 +34,13 @@ def _get_direct_neighbor_ids(db: Session, user_id: str) -> set[str]:
     return {c.target_id if c.source_id == user_id else c.source_id for c in conns}
 
 
-def _hydrate_path(db: Session, raw_path: dict, viewer_id: str, direct_neighbors: set[str]) -> PathDetail:
+def _hydrate_path(
+    db: Session,
+    raw_path: dict,
+    viewer_id: str,
+    direct_neighbors: set[str],
+    viewer_is_admin: bool = False,
+) -> PathDetail:
     node_ids = raw_path["node_ids"]
     profiles = {p.id: p for p in db.query(Profile).filter(Profile.id.in_(node_ids)).all()}
     ordered_nodes: list[ProfileOut] = []
@@ -39,10 +50,10 @@ def _hydrate_path(db: Session, raw_path: dict, viewer_id: str, direct_neighbors:
             continue
         p_out = ProfileOut.model_validate(p)
         is_intermediate = 0 < idx < len(node_ids) - 1
-        # Üye olmayan (SHADOW) ara kişiler doğrudan arkadaş değilse maskelenir
+        # Doğrudan bağlantısı olmayan ara kişiler normal üyelere maskelenir
         if (
-            is_intermediate
-            and p.profile_type == ProfileType.SHADOW
+            not viewer_is_admin
+            and is_intermediate
             and nid not in direct_neighbors
             and nid != viewer_id
         ):
@@ -122,6 +133,79 @@ def get_ego_graph(
     return GraphSnapshot(**data)
 
 
+_MEMBER_MAP_CACHE: dict[str, tuple[float, bytes, bytes]] = {}
+_MEMBER_MAP_CACHE_TTL_SEC = 300.0
+_MEMBER_MAP_LOCK = threading.Lock()
+
+
+def invalidate_member_map_cache() -> None:
+    _MEMBER_MAP_CACHE.clear()
+
+
+@router.get("/global-map")
+def get_member_global_map(
+    request: Request,
+    compact: bool = Query(False),
+    db: Session = Depends(get_db),
+    current_user: Profile = Depends(get_current_user),
+):
+    """
+    Normal üyelerin de sistemdeki tüm indekslenen bağlantıları harita üzerinde görmesini sağlar.
+    Üyenin doğrudan bağı olmayan kişilerin isim ve kimlik bilgileri gizlenir.
+    """
+    cache_key = f"{'c' if compact else 'f'}:{current_user.id}:{int(bool(current_user.is_admin))}"
+    accepts_gzip = "gzip" in (request.headers.get("accept-encoding") or "").lower()
+    now = time.monotonic()
+    cached = _MEMBER_MAP_CACHE.get(cache_key)
+    if cached and (now - cached[0]) < _MEMBER_MAP_CACHE_TTL_SEC:
+        if accepts_gzip:
+            return Response(
+                content=cached[2],
+                media_type="application/json",
+                headers={"Content-Encoding": "gzip", "Vary": "Accept-Encoding"},
+            )
+        return Response(content=cached[1], media_type="application/json")
+
+    with _MEMBER_MAP_LOCK:
+        now = time.monotonic()
+        cached = _MEMBER_MAP_CACHE.get(cache_key)
+        if cached and (now - cached[0]) < _MEMBER_MAP_CACHE_TTL_SEC:
+            if accepts_gzip:
+                return Response(
+                    content=cached[2],
+                    media_type="application/json",
+                    headers={"Content-Encoding": "gzip", "Vary": "Accept-Encoding"},
+                )
+            return Response(content=cached[1], media_type="application/json")
+
+        if compact:
+            payload_str = build_compact_global_map_json(
+                db,
+                viewer=current_user,
+                mask_non_direct=not current_user.is_admin,
+            )
+            payload = payload_str.encode("utf-8")
+        else:
+            data = build_global_map_snapshot(
+                db,
+                viewer=current_user,
+                mask_non_direct=not current_user.is_admin,
+            )
+            payload = json.dumps(data, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+        gz_payload = gzip.compress(payload, compresslevel=1)
+        if len(_MEMBER_MAP_CACHE) > 32:
+            _MEMBER_MAP_CACHE.clear()
+        _MEMBER_MAP_CACHE[cache_key] = (time.monotonic(), payload, gz_payload)
+
+    if accepts_gzip:
+        return Response(
+            content=gz_payload,
+            media_type="application/json",
+            headers={"Content-Encoding": "gzip", "Vary": "Accept-Encoding"},
+        )
+    return Response(content=payload, media_type="application/json")
+
+
 @router.get("/profiles", response_model=list[ProfileOut])
 def search_profiles(
     q: Optional[str] = Query(None, description="Ad-soyad, şirket veya unvan araması"),
@@ -160,7 +244,10 @@ def find_paths_to_person(
     raw = graph_repo.find_paths(viewer_id=current_user.id, target_id=target_id, k_alternatives=4)
     record_event(db, "PATH_FIND", user=current_user, metadata={"query": target.full_name})
     direct_neighbors = _get_direct_neighbor_ids(db, current_user.id)
-    hydrated_paths = [_hydrate_path(db, p, current_user.id, direct_neighbors) for p in raw.get("paths", [])]
+    hydrated_paths = [
+        _hydrate_path(db, p, current_user.id, direct_neighbors, viewer_is_admin=bool(current_user.is_admin))
+        for p in raw.get("paths", [])
+    ]
     return PathSearchResponse(
         target=ProfileOut.model_validate(target),
         reachable=raw["reachable"],
@@ -243,7 +330,17 @@ def goal_based_search(
         if current_user.id in (p.blocked_user_ids or []):
             continue
         raw = graph_repo.find_paths(viewer_id=current_user.id, target_id=p.id, k_alternatives=1)
-        best_path = _hydrate_path(db, raw["paths"][0], current_user.id, direct_neighbors) if raw.get("paths") else None
+        best_path = (
+            _hydrate_path(
+                db,
+                raw["paths"][0],
+                current_user.id,
+                direct_neighbors,
+                viewer_is_admin=bool(current_user.is_admin),
+            )
+            if raw.get("paths")
+            else None
+        )
         results.append(
             GoalSearchResultItem(
                 target=ProfileOut.model_validate(p),

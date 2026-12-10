@@ -24,6 +24,7 @@ SUPPORTED_LANGUAGES = [
     {"code": "th", "name": "Thai", "native_name": "ไทย", "dir": "ltr"},
     {"code": "pl", "name": "Polish", "native_name": "Polski", "dir": "ltr"},
     {"code": "nl", "name": "Dutch", "native_name": "Nederlands", "dir": "ltr"},
+    {"code": "fa", "name": "Persian", "native_name": "فارسی", "dir": "rtl"},
 ]
 
 SUPPORTED_CODES = {lang["code"] for lang in SUPPORTED_LANGUAGES}
@@ -66,6 +67,9 @@ COUNTRY_OFFICIAL_LANGUAGES: dict[str, list[str]] = {
     "TH": ["th"],
     "PL": ["pl"],
     "NL": ["nl"],
+    "IR": ["fa"],
+    "AF": ["fa"],
+    "TJ": ["fa"],
 }
 
 

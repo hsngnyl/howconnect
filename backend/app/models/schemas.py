@@ -212,6 +212,8 @@ class GraphNodeVis(BaseModel):
     degree: int = 0
     is_self: bool = False
     is_own_network: bool = True
+    is_masked: bool = False
+    connection_degree: Optional[int] = None
 
 
 class GraphEdgeVis(BaseModel):
@@ -222,9 +224,13 @@ class GraphEdgeVis(BaseModel):
     warmth_score: float
     mutual_friends_count: int
     is_own_network: bool = True
+    connection_degree: Optional[int] = None
 
 
 class GraphSnapshot(BaseModel):
+    degree_mode: bool = False
+    total_profiles: Optional[int] = None
+    total_connections: Optional[int] = None
     nodes: list[GraphNodeVis]
     edges: list[GraphEdgeVis]
 

@@ -11,7 +11,7 @@ import {
   User,
   Users,
 } from 'lucide-react';
-import { api, setToken } from './api/client';
+import { api, ApiError, setToken } from './api/client';
 import { GraphCanvas } from './components/GraphCanvas';
 import { PathExplorer } from './components/PathExplorer';
 import { ConnectionsManager } from './components/ConnectionsManager';
@@ -45,14 +45,14 @@ export function App() {
   const [guestView, setGuestView] = useState<'landing' | 'login' | 'register'>('landing');
   const [showHomeAfterLogin, setShowHomeAfterLogin] = useState(false);
 
-  const loadAdminNetworks = async (clusterId: number | null = selectedAdminCluster) => {
+  const loadAdminNetworks = async (clusterId: number | null = selectedAdminCluster, includeMap = false) => {
     try {
-      const [netRes, mapRes] = await Promise.all([
-        api.getAdminGlobalNetwork(clusterId, 280),
-        api.getAdminGlobalMap(),
-      ]);
+      const netRes = await api.getAdminGlobalNetwork(clusterId, 280);
       setAdminNetworkData(netRes);
-      setAdminMapSnapshot(mapRes);
+      if (includeMap) {
+        const mapRes = await api.getAdminGlobalMap();
+        setAdminMapSnapshot(mapRes);
+      }
     } catch {
       // ignore
     }
@@ -83,7 +83,11 @@ export function App() {
         setUser(u);
         return loadGraph(u);
       })
-      .catch(() => setToken(null))
+      .catch((err) => {
+        if (err instanceof ApiError && err.status === 401) {
+          setToken(null);
+        }
+      })
       .finally(() => setCheckingAuth(false));
   }, []);
 

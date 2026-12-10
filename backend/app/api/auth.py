@@ -139,15 +139,32 @@ def register(payload: RegisterRequest, background_tasks: BackgroundTasks, db: Se
 @router.post("/login", response_model=TokenResponse)
 def login(payload: LoginRequest, db: Session = Depends(get_db)):
     ident = payload.email.strip().lower()
+    # Önce tekil indeksleri kullanan hızlı eşleşme; bulunamazsa büyük/küçük harf duyarsız yedek sorgu
     user = (
         db.query(Profile)
         .filter(
-            ((func.lower(Profile.email) == ident) | (func.lower(Profile.username) == ident)),
+            ((Profile.email == ident) | (Profile.username == ident)),
             Profile.profile_type == ProfileType.REGISTERED,
         )
         .first()
     )
-    if not user or not user.password_hash or not verify_password(payload.password, user.password_hash):
+    if not user:
+        user = (
+            db.query(Profile)
+            .filter(
+                ((func.lower(Profile.email) == ident) | (func.lower(Profile.username) == ident)),
+                Profile.profile_type == ProfileType.REGISTERED,
+            )
+            .first()
+        )
+    if not user:
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Kullanıcı adı/e-posta veya şifre hatalı.")
+    if not user.password_hash:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Bu hesap sosyal medya ile oluşturulmuştur. Lütfen ilgili sosyal medya butonuyla giriş yapın.",
+        )
+    if not verify_password(payload.password, user.password_hash):
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Kullanıcı adı/e-posta veya şifre hatalı.")
 
     record_event(db, "LOGIN", user=user)

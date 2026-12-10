@@ -139,8 +139,15 @@ export interface IntroRequestItem {
 }
 
 export interface GraphSnapshot {
+  compact?: boolean;
+  degree_mode?: boolean;
   total_profiles?: number;
+  total_connections?: number;
   total_clusters?: number;
+  colors?: string[];
+  locations?: Array<[string, string, string]>;
+  packed_nodes?: Array<[string, string, number, number, number, number]>;
+  location_arcs?: Array<[number, number, number, number, number]>;
   nodes: Array<{
     id: string;
     full_name: string;
@@ -162,6 +169,8 @@ export interface GraphSnapshot {
     cluster_color?: string;
     is_self: boolean;
     is_own_network?: boolean;
+    is_masked?: boolean;
+    connection_degree?: number | null;
   }>;
   edges: Array<{
     source: string;
@@ -173,5 +182,6 @@ export interface GraphSnapshot {
     cluster_id?: number;
     cluster_color?: string;
     is_own_network?: boolean;
+    connection_degree?: number | null;
   }>;
 }

@@ -25,7 +25,7 @@ class GraphRepository(ABC):
         pass
 
     @abstractmethod
-    def upsert_edge(self, connection: Connection) -> None:
+    def upsert_edge(self, connection: Connection, refresh_weight: bool = True) -> None:
         pass
 
     @abstractmethod
@@ -64,8 +64,106 @@ class NetworkXGraphRepository(GraphRepository):
         for p in profiles:
             self.upsert_node(p)
         for c in connections:
-            self.upsert_edge(c)
+            self.upsert_edge(c, refresh_weight=False)
         self._refresh_all_edge_weights()
+
+    def rebuild_from_session(self, db: Any) -> None:
+        """Büyük veritabanlarında ORM nesnesi yaratmadan sadece graf sütunlarını okuyarak hızlı kurulum yapar."""
+        new_graph = nx.Graph()
+        prof_rows = db.query(
+            Profile.id,
+            Profile.full_name,
+            Profile.profile_type,
+            Profile.is_verified,
+            Profile.is_hidden,
+            Profile.allow_path_visibility,
+            Profile.allow_intro_requests,
+            Profile.blocked_user_ids,
+            Profile.city,
+            Profile.country,
+            Profile.avatar_url,
+            Profile.sector,
+            Profile.company,
+            Profile.job_title,
+            Profile.university,
+            Profile.is_notable,
+            Profile.created_by_id,
+            Profile.languages,
+        ).all()
+        for r in prof_rows:
+            pt = r.profile_type.value if hasattr(r.profile_type, "value") else r.profile_type
+            new_graph.add_node(
+                r.id,
+                id=r.id,
+                full_name=r.full_name,
+                profile_type=pt,
+                is_verified=r.is_verified,
+                is_hidden=r.is_hidden,
+                allow_path_visibility=r.allow_path_visibility,
+                allow_intro_requests=r.allow_intro_requests,
+                blocked_user_ids=list(r.blocked_user_ids or []),
+                city=r.city,
+                country=r.country,
+                avatar_url=r.avatar_url,
+                sector=r.sector,
+                company=r.company,
+                job_title=r.job_title,
+                university=r.university,
+                is_notable=r.is_notable,
+                created_by_id=r.created_by_id,
+                languages=list(r.languages or []),
+            )
+
+        conn_rows = db.query(
+            Connection.source_id,
+            Connection.target_id,
+            Connection.relationship_type,
+            Connection.base_strength,
+            Connection.platforms,
+        ).all()
+        for c in conn_rows:
+            if not new_graph.has_node(c.source_id) or not new_graph.has_node(c.target_id):
+                continue
+            rel_val = (
+                c.relationship_type.value
+                if hasattr(c.relationship_type, "value")
+                else str(c.relationship_type)
+            )
+            base_strength = c.base_strength or RELATIONSHIP_BASE_STRENGTH.get(
+                RelationshipType(rel_val), 40
+            )
+            platforms = list(dict.fromkeys(c.platforms or ["manual"]))
+            if new_graph.has_edge(c.source_id, c.target_id):
+                existing = new_graph[c.source_id][c.target_id]
+                merged_platforms = list(dict.fromkeys(existing.get("platforms", []) + platforms))
+                if base_strength < existing.get("base_strength", 0):
+                    base_strength = existing["base_strength"]
+                    rel_val = existing["relationship_type"]
+                platforms = merged_platforms
+            new_graph.add_edge(
+                c.source_id,
+                c.target_id,
+                relationship_type=rel_val,
+                platforms=platforms,
+                base_strength=base_strength,
+                mutual_friends_count=0,
+                warmth_score=float(base_strength),
+                cost=1000.0 / max(1.0, float(base_strength)),
+            )
+
+        # Komşu kümelerini bir kez oluşturarak ortak arkadaş ağırlıklarını hızlı hesapla
+        adj_sets = {n: set(new_graph.neighbors(n)) for n in new_graph.nodes()}
+        for u, v, data in new_graph.edges(data=True):
+            nu = adj_sets[u]
+            nv = adj_sets[v]
+            mutual = len(nu & nv) if len(nu) <= len(nv) else len(nv & nu)
+            extra_platforms = max(0, len(data.get("platforms", [])) - 1)
+            warmth = min(135.0, float(data.get("base_strength", 40) + extra_platforms * 10 + min(25, mutual * 4)))
+            data["mutual_friends_count"] = mutual
+            data["warmth_score"] = round(warmth, 1)
+            data["cost"] = round(1000.0 / max(1.0, warmth), 4)
+
+        self.graph = new_graph
 
     def upsert_node(self, profile: Profile) -> None:
         self.graph.add_node(
@@ -86,13 +184,15 @@ class NetworkXGraphRepository(GraphRepository):
             job_title=profile.job_title,
             university=profile.university,
             is_notable=profile.is_notable,
+            created_by_id=profile.created_by_id,
+            languages=list(profile.languages or []),
         )
 
     def remove_node(self, node_id: str) -> None:
         if self.graph.has_node(node_id):
             self.graph.remove_node(node_id)
 
-    def upsert_edge(self, connection: Connection) -> None:
+    def upsert_edge(self, connection: Connection, refresh_weight: bool = True) -> None:
         if not self.graph.has_node(connection.source_id) or not self.graph.has_node(connection.target_id):
             return
         rel_val = (
@@ -123,11 +223,20 @@ class NetworkXGraphRepository(GraphRepository):
             warmth_score=float(base_strength),
             cost=1000.0 / max(1.0, float(base_strength)),
         )
-        self._refresh_edge_weight(connection.source_id, connection.target_id)
+        if refresh_weight:
+            self._refresh_edge_weight(connection.source_id, connection.target_id)
 
     def _refresh_all_edge_weights(self) -> None:
-        for u, v in list(self.graph.edges()):
-            self._refresh_edge_weight(u, v)
+        adj_sets = {n: set(self.graph.neighbors(n)) for n in self.graph.nodes()}
+        for u, v, data in self.graph.edges(data=True):
+            nu = adj_sets[u]
+            nv = adj_sets[v]
+            mutual = len(nu & nv) if len(nu) <= len(nv) else len(nv & nu)
+            extra_platforms = max(0, len(data.get("platforms", [])) - 1)
+            warmth = min(135.0, float(data.get("base_strength", 40) + extra_platforms * 10 + min(25, mutual * 4)))
+            data["mutual_friends_count"] = mutual
+            data["warmth_score"] = round(warmth, 1)
+            data["cost"] = round(1000.0 / max(1.0, warmth), 4)
 
     def _refresh_edge_weight(self, u: str, v: str) -> None:
         if not self.graph.has_edge(u, v):
@@ -267,51 +376,56 @@ class NetworkXGraphRepository(GraphRepository):
 
         return {"reachable": True, "reason": None, "paths": results}
 
-    def get_ego_network(self, viewer_id: str, depth: int = 2, max_nodes: int = 180) -> dict[str, Any]:
+    def get_ego_network(self, viewer_id: str, depth: int = 3, max_nodes: int = 180) -> dict[str, Any]:
         if not self.graph.has_node(viewer_id):
-            return {"nodes": [], "edges": []}
+            return {"nodes": [], "edges": [], "total_profiles": 0, "total_connections": 0, "degree_mode": True}
 
-        sub = self._build_privacy_subgraph(viewer_id)
+        # Tüm görünür (is_hidden=False) profiller — yönetici ile aynı toplam sayı
+        visible_ids = [
+            nid for nid, attrs in self.graph.nodes(data=True)
+            if not attrs.get("is_hidden", False) or nid == viewer_id
+        ]
+        sub = self.graph.subgraph(visible_ids)
         if not sub.has_node(viewer_id):
-            return {"nodes": [], "edges": []}
+            return {"nodes": [], "edges": [], "total_profiles": 0, "total_connections": 0, "degree_mode": True}
 
-        direct_neighbors = set(sub.neighbors(viewer_id))
+        total_visible_profiles = sub.number_of_nodes()
+        total_visible_connections = sub.number_of_edges()
 
-        # 1) Kendi ağına (1. derece) ve kendi bileşenindeki köprülere (2-3. derece) öncelikli kota
-        own_budget = max(40, int(max_nodes * 0.6))
-        visited = {viewer_id}
+        # 1) 1., 2. ve 3. derece bağlantıları BFS ile derece bilgisiyle topla
+        own_budget = max(60, int(max_nodes * 0.7))
+        hop_dist: dict[str, int] = {viewer_id: 0}
+        visited: set[str] = {viewer_id}
         frontier = [viewer_id]
-        for _ in range(depth):
+        max_named_depth = max(3, depth)
+        for cur_depth in range(1, max_named_depth + 1):
             next_frontier = []
             for u in frontier:
-                # Yüksek dereceli köprü komşuları öne al
                 nbs = sorted(sub.neighbors(u), key=lambda x: sub.degree(x), reverse=True)
                 for v in nbs:
-                    if v not in visited:
-                        visited.add(v)
+                    if v not in hop_dist:
+                        hop_dist[v] = cur_depth
+                        if len(visited) < own_budget:
+                            visited.add(v)
                         next_frontier.append(v)
-                        if len(visited) >= own_budget:
-                            break
-                if len(visited) >= own_budget:
-                    break
             frontier = next_frontier
-            if not frontier or len(visited) >= own_budget:
+            if not frontier:
                 break
 
-        # 2) Kalan kotayla sistemdeki diğer indekslenen köprüleri / ağ merkezlerini de (silik görünüm için) ekle
+        # 2) Kalan kotayla sistemdeki daha uzak (4+ derece / bağlantısız) kişileri isimsiz olarak ekle
         if len(visited) < max_nodes:
             other_candidates = [
                 nid for nid in sub.nodes() if nid not in visited
             ]
             other_candidates.sort(
                 key=lambda nid: (
+                    1 if hop_dist.get(nid, 4) <= 3 else 0,
                     1 if sub.nodes[nid].get("profile_type") == "REGISTERED" else 0,
                     1 if sub.nodes[nid].get("is_notable") else 0,
                     sub.degree(nid),
                 ),
                 reverse=True,
             )
-            # En önemli dış merkezleri ve her birinden birkaç komşuyu dengeli seç (milyon ölçeğinde sabit O(max_nodes))
             top_external_hubs = other_candidates[:20]
             for hub in top_external_hubs:
                 if len(visited) >= max_nodes:
@@ -334,15 +448,19 @@ class NetworkXGraphRepository(GraphRepository):
         ego = sub.subgraph(visited)
         nodes = []
         for nid, attrs in ego.nodes(data=True):
-            is_own = nid == viewer_id or nid in direct_neighbors
-            is_masked = (
-                not is_own
-                and attrs.get("profile_type") == "SHADOW"
-            )
+            blocked = attrs.get("blocked_user_ids") or []
+            if nid == viewer_id:
+                deg_level = 0
+            elif viewer_id in blocked:
+                deg_level = 4
+            else:
+                deg_level = min(4, hop_dist.get(nid, 4))
+            is_named = deg_level <= 3
+            is_masked = not is_named
             nodes.append(
                 {
                     "id": nid,
-                    "full_name": "Gizli Ara Kişi" if is_masked else attrs.get("full_name", ""),
+                    "full_name": "" if is_masked else attrs.get("full_name", ""),
                     "profile_type": attrs.get("profile_type", "SHADOW"),
                     "avatar_url": None if is_masked else attrs.get("avatar_url"),
                     "job_title": None if is_masked else attrs.get("job_title"),
@@ -354,12 +472,17 @@ class NetworkXGraphRepository(GraphRepository):
                     "is_verified": attrs.get("is_verified", False),
                     "degree": sub.degree(nid),
                     "is_self": nid == viewer_id,
-                    "is_own_network": is_own,
+                    "is_own_network": is_named,
+                    "is_masked": is_masked,
+                    "connection_degree": deg_level,
                 }
             )
         edges = []
         for u, v, e in ego.edges(data=True):
             self._refresh_edge_weight(u, v)
+            du = min(4, hop_dist.get(u, 4))
+            dv = min(4, hop_dist.get(v, 4))
+            edge_deg = max(du, dv)
             edges.append(
                 {
                     "source": u,
@@ -368,10 +491,17 @@ class NetworkXGraphRepository(GraphRepository):
                     "platforms": e.get("platforms", ["manual"]),
                     "warmth_score": e.get("warmth_score", 40.0),
                     "mutual_friends_count": e.get("mutual_friends_count", 0),
-                    "is_own_network": (u == viewer_id or v == viewer_id),
+                    "is_own_network": edge_deg <= 3,
+                    "connection_degree": edge_deg,
                 }
             )
-        return {"nodes": nodes, "edges": edges}
+        return {
+            "degree_mode": True,
+            "total_profiles": total_visible_profiles,
+            "total_connections": total_visible_connections,
+            "nodes": nodes,
+            "edges": edges,
+        }
 
 
 # Singleton graf motoru örneği

@@ -1,10 +1,13 @@
 from collections import Counter
 import csv
 from datetime import datetime, timedelta, timezone
+import gzip
 import io
+import json
+import threading
 import time
 from typing import Any, Optional
-from fastapi import APIRouter, Depends, HTTPException, Query, status
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response, status
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
@@ -28,6 +31,13 @@ from app.services.entity_resolution import (
     auto_merge_matching_profiles,
     merge_profiles_lossless,
 )
+from app.services.map_snapshot import (
+    CLUSTER_COLORS,
+    LANGUAGE_COUNTRY_FALLBACK,
+    build_compact_global_map_json,
+    build_global_map_snapshot,
+    invalidate_map_cache,
+)
 
 router = APIRouter(prefix="/admin", tags=["Yönetim Paneli"])
 
@@ -41,12 +51,20 @@ def require_admin(current_user: Profile = Depends(get_current_user)) -> Profile:
     return current_user
 
 
+_OVERVIEW_CACHE: dict[str, Any] = {"ts": 0.0, "data": None}
+_DUP_GROUPS_CACHE: dict[str, Any] = {"ts": 0.0, "data": None}
+
+
 @router.get("/overview")
 def get_admin_overview(
     db: Session = Depends(get_db),
     _: Profile = Depends(require_admin),
 ):
     from sqlalchemy import func
+
+    now = time.monotonic()
+    if _OVERVIEW_CACHE["data"] is not None and (now - _OVERVIEW_CACHE["ts"]) < 15.0:
+        return _OVERVIEW_CACHE["data"]
 
     # Milyon ölçeğinde bellek dostu SQL toplulaştırmaları (tam tablo yüklemeden)
     total_profiles = db.query(func.count(Profile.id)).scalar() or 0
@@ -171,7 +189,7 @@ def get_admin_overview(
             }
         )
 
-    return {
+    result_overview = {
         "summary": {
             "total_indexed_profiles": total_profiles,
             "registered_count": registered_count,
@@ -188,6 +206,9 @@ def get_admin_overview(
         "members": members_out,
         "reports": reports_out,
     }
+    _OVERVIEW_CACHE["ts"] = time.monotonic()
+    _OVERVIEW_CACHE["data"] = result_overview
+    return result_overview
 
 
 @router.post("/members/{user_id}/toggle-verify")
@@ -438,110 +459,211 @@ def admin_list_indexed_profiles(
     q: str = Query("", description="Ad, şehir, ülke, şirket veya handle araması"),
     profile_type: str = Query("ALL", pattern="^(ALL|REGISTERED|SHADOW)$"),
     country: str = Query("", description="Ülke filtresi"),
+    platform: str = Query("", description="Platform filtresi (linkedin, instagram, x, facebook, manual...)"),
     owner_id: str = Query("", description="Bu üyenin hesabından indekslenen kişiler"),
     has_location: bool = Query(False, description="Yalnızca şehir/ülkesi dolu olanlar"),
+    sort: str = Query("newest", pattern="^(newest|connections_desc|name_asc)$"),
     page: int = Query(1, ge=1),
     limit: int = Query(100, ge=1, le=200),
     db: Session = Depends(get_db),
     _: Profile = Depends(require_admin),
 ):
-    """Yöneticinin indekslenen tüm profiller arasında gezinmesini, aramasını ve olası mükerrerleri görmesini sağlar."""
-    all_profiles = db.query(Profile).order_by(Profile.created_at.desc()).all()
-    all_conns = db.query(Connection).all()
+    """Yöneticinin indekslenen tüm profiller arasında hızlı SQL sorgularıyla gezinmesini, aramasını ve olası mükerrerleri görmesini sağlar."""
+    from sqlalchemy import String as SqlString, cast, func, or_
 
-    profile_name_map = {p.id: p.full_name for p in all_profiles}
-    conn_counts: Counter[str] = Counter()
-    owner_neighbor_ids: set[str] = set()
-    for c in all_conns:
-        conn_counts[c.source_id] += 1
-        conn_counts[c.target_id] += 1
-        if owner_id:
-            if c.source_id == owner_id:
-                owner_neighbor_ids.add(c.target_id)
-            elif c.target_id == owner_id:
-                owner_neighbor_ids.add(c.source_id)
+    query = db.query(Profile)
 
-    # Aynı normalleştirilmiş isme sahip olası mükerrer gruplar
-    name_groups: dict[str, list[Profile]] = {}
-    for p in all_profiles:
-        if p.is_hidden:
-            continue
-        nk = _normalize_text(p.full_name)
-        if nk:
-            name_groups.setdefault(nk, []).append(p)
+    if profile_type != "ALL":
+        query = query.filter(Profile.profile_type == ProfileType(profile_type))
 
-    duplicate_groups = [
-        {
-            "normalized_name": nk,
-            "display_name": grp[0].full_name,
-            "count": len(grp),
-            "profiles": [
-                {
-                    "id": gp.id,
-                    "full_name": gp.full_name,
-                    "profile_type": gp.profile_type.value,
-                    "city": gp.city,
-                    "country": gp.country,
-                    "languages": gp.languages or [],
-                    "company": gp.company,
-                    "social_handles": gp.social_handles or {},
-                    "connections_count": conn_counts.get(gp.id, 0),
-                }
-                for gp in grp
-            ],
-        }
-        for nk, grp in name_groups.items()
-        if len(grp) >= 2
-    ]
-
-    q_norm = _normalize_text(q)
-    c_norm = _normalize_text(country)
-
-    filtered: list[Profile] = []
-    for p in all_profiles:
-        if owner_id and p.id not in owner_neighbor_ids and p.created_by_id != owner_id:
-            continue
-        if has_location and not (p.city or p.country):
-            continue
-        if profile_type != "ALL" and p.profile_type.value != profile_type:
-            continue
-        if c_norm and _normalize_text(p.country) != c_norm:
-            continue
-        if q_norm:
-            haystack = " ".join(
-                [
-                    p.full_name or "",
-                    p.email or "",
-                    p.city or "",
-                    p.country or "",
-                    p.company or "",
-                    p.job_title or "",
-                    " ".join(str(v) for v in (p.social_handles or {}).values() if v),
-                ]
+    if has_location:
+        query = query.filter(
+            or_(
+                (Profile.city != None) & (Profile.city != ""),
+                (Profile.country != None) & (Profile.country != ""),
             )
-            if q_norm not in _normalize_text(haystack):
-                continue
-        filtered.append(p)
+        )
 
-    total = len(filtered)
-    start = (page - 1) * limit
-    page_items = filtered[start : start + limit]
+    if country and country.strip():
+        query = query.filter(func.lower(Profile.country) == country.strip().lower())
+
+    if platform and platform.strip():
+        plat_like = f'%"{platform.strip().lower()}"%'
+        query = query.filter(cast(Profile.social_handles, SqlString).ilike(plat_like))
+
+    if owner_id:
+        owner_conn_subq = (
+            db.query(Connection.target_id)
+            .filter(Connection.source_id == owner_id)
+            .union(db.query(Connection.source_id).filter(Connection.target_id == owner_id))
+        )
+        query = query.filter(
+            or_(
+                Profile.created_by_id == owner_id,
+                Profile.id.in_(owner_conn_subq),
+            )
+        )
+
+    if q and q.strip():
+        like = f"%{q.strip()}%"
+        query = query.filter(
+            or_(
+                Profile.full_name.ilike(like),
+                Profile.username.ilike(like),
+                Profile.email.ilike(like),
+                Profile.city.ilike(like),
+                Profile.country.ilike(like),
+                Profile.company.ilike(like),
+                Profile.job_title.ilike(like),
+                Profile.sector.ilike(like),
+                cast(Profile.social_handles, SqlString).ilike(like),
+            )
+        )
+
+    total = query.count()
+
+    # Bağlantı sayısına göre sıralama istendiğinde alt sorgu ile say
+    deg_src = (
+        db.query(Connection.source_id.label("pid"), func.count(Connection.id).label("cnt"))
+        .group_by(Connection.source_id)
+    )
+    deg_tgt = (
+        db.query(Connection.target_id.label("pid"), func.count(Connection.id).label("cnt"))
+        .group_by(Connection.target_id)
+    )
+
+    if sort == "name_asc":
+        query = query.order_by(Profile.full_name.asc())
+    elif sort == "connections_desc":
+        union_deg = deg_src.union_all(deg_tgt).subquery()
+        deg_total = (
+            db.query(union_deg.c.pid, func.sum(union_deg.c.cnt).label("total_deg"))
+            .group_by(union_deg.c.pid)
+            .subquery()
+        )
+        query = query.outerjoin(deg_total, Profile.id == deg_total.c.pid).order_by(
+            func.coalesce(deg_total.c.total_deg, 0).desc(),
+            Profile.created_at.desc(),
+        )
+    else:
+        query = query.order_by(Profile.created_at.desc())
+
+    page_items = query.offset((page - 1) * limit).limit(limit).all()
+    page_ids = [p.id for p in page_items]
+
+    conn_counts: Counter[str] = Counter()
+    if page_ids:
+        for pid, cnt in (
+            db.query(Connection.source_id, func.count(Connection.id))
+            .filter(Connection.source_id.in_(page_ids))
+            .group_by(Connection.source_id)
+            .all()
+        ):
+            conn_counts[pid] += cnt
+        for pid, cnt in (
+            db.query(Connection.target_id, func.count(Connection.id))
+            .filter(Connection.target_id.in_(page_ids))
+            .group_by(Connection.target_id)
+            .all()
+        ):
+            conn_counts[pid] += cnt
+
+    creator_ids = list({p.created_by_id for p in page_items if p.created_by_id})
+    creator_names = (
+        dict(db.query(Profile.id, Profile.full_name).filter(Profile.id.in_(creator_ids)).all())
+        if creator_ids
+        else {}
+    )
+
+    # Olası mükerrer grupları hızlı SQL GROUP BY ile bul (60s önbellekli)
+    duplicate_groups = []
+    if page == 1 and not q.strip():
+        now_dup = time.monotonic()
+        if _DUP_GROUPS_CACHE["data"] is not None and (now_dup - _DUP_GROUPS_CACHE["ts"]) < 60.0:
+            duplicate_groups = _DUP_GROUPS_CACHE["data"]
+        else:
+            dup_names = (
+                db.query(func.lower(func.trim(Profile.full_name)).label("nk"), func.count(Profile.id).label("cnt"))
+                .filter(Profile.is_hidden == False)
+                .group_by(func.lower(func.trim(Profile.full_name)))
+                .having(func.count(Profile.id) >= 2)
+                .order_by(func.count(Profile.id).desc())
+                .limit(15)
+                .all()
+            )
+            dup_keys = [nk for nk, _ in dup_names if nk]
+            if dup_keys:
+                dup_profiles = (
+                    db.query(Profile)
+                    .filter(Profile.is_hidden == False, func.lower(func.trim(Profile.full_name)).in_(dup_keys))
+                    .all()
+                )
+                dup_ids = [dp.id for dp in dup_profiles]
+                dup_conn_counts: Counter[str] = Counter()
+                if dup_ids:
+                    for pid, cnt in (
+                        db.query(Connection.source_id, func.count(Connection.id))
+                        .filter(Connection.source_id.in_(dup_ids))
+                        .group_by(Connection.source_id)
+                        .all()
+                    ):
+                        dup_conn_counts[pid] += cnt
+                    for pid, cnt in (
+                        db.query(Connection.target_id, func.count(Connection.id))
+                        .filter(Connection.target_id.in_(dup_ids))
+                        .group_by(Connection.target_id)
+                        .all()
+                    ):
+                        dup_conn_counts[pid] += cnt
+
+                grouped: dict[str, list[Profile]] = {}
+                for dp in dup_profiles:
+                    grouped.setdefault((dp.full_name or "").strip().lower(), []).append(dp)
+                for nk in dup_keys:
+                    grp = grouped.get(nk, [])
+                    if len(grp) >= 2:
+                        duplicate_groups.append(
+                            {
+                                "normalized_name": nk,
+                                "display_name": grp[0].full_name,
+                                "count": len(grp),
+                                "profiles": [
+                                    {
+                                        "id": gp.id,
+                                        "full_name": gp.full_name,
+                                        "profile_type": gp.profile_type.value,
+                                        "city": gp.city,
+                                        "country": gp.country,
+                                        "languages": gp.languages or [],
+                                        "company": gp.company,
+                                        "social_handles": gp.social_handles or {},
+                                        "connections_count": dup_conn_counts.get(gp.id, 0),
+                                    }
+                                    for gp in grp[:8]
+                                ],
+                            }
+                        )
+            _DUP_GROUPS_CACHE["ts"] = time.monotonic()
+            _DUP_GROUPS_CACHE["data"] = duplicate_groups
 
     return {
         "total": total,
         "page": page,
         "limit": limit,
-        "duplicate_groups": duplicate_groups[:20],
+        "duplicate_groups": duplicate_groups,
         "items": [
             {
                 "id": p.id,
                 "full_name": p.full_name,
+                "username": p.username,
                 "avatar_url": getattr(p, "avatar_url", None),
                 "email": p.email,
                 "profile_type": p.profile_type.value,
                 "is_verified": p.is_verified,
                 "is_hidden": p.is_hidden,
                 "is_admin": p.is_admin,
+                "is_notable": p.is_notable,
+                "verification_badges": p.verification_badges or [],
                 "city": p.city,
                 "country": p.country,
                 "languages": p.languages or [],
@@ -551,11 +673,113 @@ def admin_list_indexed_profiles(
                 "university": p.university,
                 "social_handles": p.social_handles or {},
                 "connections_count": conn_counts.get(p.id, 0),
-                "created_by_name": profile_name_map.get(p.created_by_id) if p.created_by_id else None,
+                "created_by_id": p.created_by_id,
+                "created_by_name": creator_names.get(p.created_by_id) if p.created_by_id else None,
                 "created_at": p.created_at.isoformat(),
+                "updated_at": p.updated_at.isoformat() if p.updated_at else None,
             }
             for p in page_items
         ],
+    }
+
+
+@router.get("/indexed-connections")
+def admin_list_indexed_connections(
+    q: str = Query("", description="Kaynak/hedef kişi adı, şehir, şirket veya not araması"),
+    platform: str = Query("", description="Platform filtresi"),
+    relationship_type: str = Query("", description="İlişki türü filtresi"),
+    page: int = Query(1, ge=1),
+    limit: int = Query(100, ge=1, le=200),
+    db: Session = Depends(get_db),
+    _: Profile = Depends(require_admin),
+):
+    """Yöneticinin indekslenen tüm bağlantıları (köprü kenarlarını) tüm ayrıntılarıyla listelemesini ve aramasını sağlar."""
+    from sqlalchemy import String as SqlString, cast, or_
+    from sqlalchemy.orm import aliased
+
+    Src = aliased(Profile)
+    Tgt = aliased(Profile)
+
+    query = (
+        db.query(Connection, Src, Tgt)
+        .join(Src, Connection.source_id == Src.id)
+        .join(Tgt, Connection.target_id == Tgt.id)
+    )
+
+    if platform and platform.strip():
+        plat_like = f'%"{platform.strip().lower()}"%'
+        query = query.filter(cast(Connection.platforms, SqlString).ilike(plat_like))
+
+    if relationship_type and relationship_type.strip():
+        from app.models.entities import RelationshipType
+        try:
+            query = query.filter(Connection.relationship_type == RelationshipType(relationship_type.strip()))
+        except ValueError:
+            pass
+
+    if q and q.strip():
+        like = f"%{q.strip()}%"
+        query = query.filter(
+            or_(
+                Src.full_name.ilike(like),
+                Tgt.full_name.ilike(like),
+                Src.city.ilike(like),
+                Tgt.city.ilike(like),
+                Src.country.ilike(like),
+                Tgt.country.ilike(like),
+                Src.company.ilike(like),
+                Tgt.company.ilike(like),
+                Connection.notes.ilike(like),
+            )
+        )
+
+    total = query.count()
+    rows = (
+        query.order_by(Connection.created_at.desc())
+        .offset((page - 1) * limit)
+        .limit(limit)
+        .all()
+    )
+
+    items = []
+    for c, s, t in rows:
+        items.append(
+            {
+                "id": c.id,
+                "platforms": c.platforms or ["manual"],
+                "relationship_type": c.relationship_type.value,
+                "base_strength": c.base_strength,
+                "notes": c.notes,
+                "created_at": c.created_at.isoformat() if c.created_at else None,
+                "updated_at": c.updated_at.isoformat() if c.updated_at else None,
+                "source": {
+                    "id": s.id,
+                    "full_name": s.full_name,
+                    "profile_type": s.profile_type.value,
+                    "city": s.city,
+                    "country": s.country,
+                    "company": s.company,
+                    "job_title": s.job_title,
+                    "avatar_url": getattr(s, "avatar_url", None),
+                },
+                "target": {
+                    "id": t.id,
+                    "full_name": t.full_name,
+                    "profile_type": t.profile_type.value,
+                    "city": t.city,
+                    "country": t.country,
+                    "company": t.company,
+                    "job_title": t.job_title,
+                    "avatar_url": getattr(t, "avatar_url", None),
+                },
+            }
+        )
+
+    return {
+        "total": total,
+        "page": page,
+        "limit": limit,
+        "items": items,
     }
 
 
@@ -578,6 +802,11 @@ def admin_inspect_profile(
     other_ids = [c.target_id if c.source_id == p.id else c.source_id for c in conns]
     others = {op.id: op for op in db.query(Profile).filter(Profile.id.in_(other_ids)).all()} if other_ids else {}
 
+    creator_name = None
+    if p.created_by_id:
+        creator = db.query(Profile.full_name).filter(Profile.id == p.created_by_id).first()
+        creator_name = creator[0] if creator else None
+
     conn_list = []
     for c in conns:
         oid = c.target_id if c.source_id == p.id else c.source_id
@@ -594,9 +823,13 @@ def admin_inspect_profile(
                 "city": op.city,
                 "country": op.country,
                 "company": op.company,
+                "job_title": op.job_title,
                 "platforms": c.platforms or [],
                 "relationship_type": c.relationship_type.value,
+                "base_strength": c.base_strength,
+                "notes": c.notes,
                 "warmth_score": graph_repo.compute_warmth_score(p.id, op.id),
+                "created_at": c.created_at.isoformat() if c.created_at else None,
             }
         )
 
@@ -604,12 +837,14 @@ def admin_inspect_profile(
         "profile": {
             "id": p.id,
             "full_name": p.full_name,
+            "username": p.username,
             "avatar_url": getattr(p, "avatar_url", None),
             "email": p.email,
             "profile_type": p.profile_type.value,
             "is_verified": p.is_verified,
             "is_hidden": p.is_hidden,
             "is_admin": p.is_admin,
+            "is_notable": p.is_notable,
             "city": p.city,
             "country": p.country,
             "languages": p.languages or [],
@@ -619,7 +854,15 @@ def admin_inspect_profile(
             "university": p.university,
             "social_handles": p.social_handles or {},
             "verification_badges": p.verification_badges or [],
+            "allow_path_visibility": p.allow_path_visibility,
+            "allow_intro_requests": p.allow_intro_requests,
+            "consent_graph_processing": p.consent_graph_processing,
+            "consent_real_name_policy": p.consent_real_name_policy,
+            "consent_timestamp": p.consent_timestamp.isoformat() if p.consent_timestamp else None,
+            "created_by_id": p.created_by_id,
+            "created_by_name": creator_name,
             "created_at": p.created_at.isoformat(),
+            "updated_at": p.updated_at.isoformat() if p.updated_at else None,
         },
         "connections": conn_list,
     }
@@ -719,205 +962,83 @@ def admin_delete_profile(
     return {"status": "deleted", "id": profile_id}
 
 
-LANGUAGE_COUNTRY_FALLBACK = {
-    "türkçe": "Türkiye",
-    "turkce": "Türkiye",
-    "turkish": "Türkiye",
-    "ingilizce": "ABD",
-    "english": "ABD",
-    "almanca": "Almanya",
-    "german": "Almanya",
-    "fransızca": "Fransa",
-    "fransizca": "Fransa",
-    "french": "Fransa",
-    "arapça": "BAE",
-    "arapca": "BAE",
-    "arabic": "BAE",
-    "rusça": "Rusya",
-    "rusca": "Rusya",
-    "russian": "Rusya",
-    "ispanyolca": "İspanya",
-    "spanish": "İspanya",
-    "italyanca": "İtalya",
-    "italian": "İtalya",
-    "japonca/çince": "Japonya",
-    "japonca": "Japonya",
-    "çince": "Çin",
-}
-
-
-CLUSTER_COLORS = [
-    "#06b6d4", "#f59e0b", "#ec4899", "#10b981", "#a855f7",
-    "#3b82f6", "#f97316", "#84cc16", "#14b8a6", "#e11d48",
-    "#eab308", "#8b5cf6", "#22d3ee", "#fb7185", "#34d399",
-]
-
-
-_ADMIN_SNAPSHOT_CACHE: dict[str, tuple[float, Any]] = {}
-_ADMIN_CACHE_TTL_SEC = 20.0
+_ADMIN_SNAPSHOT_CACHE: dict[str, tuple[float, bytes, bytes]] = {}
+_ADMIN_CACHE_TTL_SEC = 300.0
+_ADMIN_CACHE_LOCK = threading.Lock()
 
 
 def _invalidate_admin_cache() -> None:
     _ADMIN_SNAPSHOT_CACHE.clear()
+    _OVERVIEW_CACHE["ts"] = 0.0
+    _OVERVIEW_CACHE["data"] = None
+    _DUP_GROUPS_CACHE["ts"] = 0.0
+    _DUP_GROUPS_CACHE["data"] = None
+    invalidate_map_cache()
+    try:
+        from app.api.graph_search import invalidate_member_map_cache
+        invalidate_member_map_cache()
+    except Exception:
+        pass
 
 
 @router.get("/global-map")
 def admin_global_map_snapshot(
+    request: Request,
     owner_id: str = Query("", description="Opsiyonel üye filtresi"),
     refresh: bool = Query(False, description="Önbelleği atlayıp taze veri üret"),
+    compact: bool = Query(False, description="100k+ harita için sıkıştırılmış kompakt format"),
     db: Session = Depends(get_db),
     _: Profile = Depends(require_admin),
 ):
-    """Sistemdeki tüm indekslenen kişileri (konumu bilinenler + ağ/dil tahmini + konumsuz küme) Dünya Haritasında gösterir."""
-    cache_key = f"map:{owner_id}"
+    """Sistemdeki tüm indekslenen kişileri (100k+ ölçek, limit olmadan) Dünya Haritasında gösterir."""
+    cache_key = f"map:{'c' if compact else 'f'}:{owner_id}"
+    accepts_gzip = "gzip" in (request.headers.get("accept-encoding") or "").lower()
     if not refresh and cache_key in _ADMIN_SNAPSHOT_CACHE:
-        ts, cached_val = _ADMIN_SNAPSHOT_CACHE[cache_key]
+        ts, raw_val, gz_val = _ADMIN_SNAPSHOT_CACHE[cache_key]
         if (time.monotonic() - ts) < _ADMIN_CACHE_TTL_SEC:
-            return cached_val
-    all_profiles = (
-        db.query(Profile)
-        .filter(Profile.is_hidden == False)
-        .order_by(Profile.created_at.desc())
-        .limit(15000)
-        .all()
-    )
-    prof_map = {p.id: p for p in all_profiles}
-    conns = db.query(Connection).all()
+            if accepts_gzip:
+                return Response(
+                    content=gz_val,
+                    media_type="application/json",
+                    headers={"Content-Encoding": "gzip", "Vary": "Accept-Encoding"},
+                )
+            return Response(content=raw_val, media_type="application/json")
 
-    neighbors_map: dict[str, list[str]] = {}
-    for c in conns:
-        neighbors_map.setdefault(c.source_id, []).append(c.target_id)
-        neighbors_map.setdefault(c.target_id, []).append(c.source_id)
+    with _ADMIN_CACHE_LOCK:
+        if not refresh and cache_key in _ADMIN_SNAPSHOT_CACHE:
+            ts, raw_val, gz_val = _ADMIN_SNAPSHOT_CACHE[cache_key]
+            if (time.monotonic() - ts) < _ADMIN_CACHE_TTL_SEC:
+                if accepts_gzip:
+                    return Response(
+                        content=gz_val,
+                        media_type="application/json",
+                        headers={"Content-Encoding": "gzip", "Vary": "Accept-Encoding"},
+                    )
+                return Response(content=raw_val, media_type="application/json")
 
-    if owner_id:
-        owner_neighbor_ids = set(neighbors_map.get(owner_id, []))
-        profiles = [
-            p for p in all_profiles
-            if p.id == owner_id or p.id in owner_neighbor_ids or p.created_by_id == owner_id
-        ]
-    else:
-        profiles = all_profiles
+        if compact:
+            payload_str = build_compact_global_map_json(
+                db, owner_id=owner_id, mask_non_direct=False, refresh=refresh
+            )
+            payload = payload_str.encode("utf-8")
+        else:
+            result = build_global_map_snapshot(db, owner_id=owner_id, mask_non_direct=False)
+            payload = json.dumps(result, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+        gz_payload = gzip.compress(payload, compresslevel=1)
+        _ADMIN_SNAPSHOT_CACHE[cache_key] = (time.monotonic(), payload, gz_payload)
 
-    node_ids = {p.id for p in profiles}
-
-    # Birbiriyle bağlantısı olmayan ağ kümelerine farklı renk atamak için Union-Find
-    parent: dict[str, str] = {nid: nid for nid in node_ids}
-
-    def find_root(x: str) -> str:
-        while parent[x] != x:
-            parent[x] = parent[parent[x]]
-            x = parent[x]
-        return x
-
-    def union_nodes(a: str, b: str) -> None:
-        ra, rb = find_root(a), find_root(b)
-        if ra != rb:
-            parent[rb] = ra
-
-    deg: Counter[str] = Counter()
-    raw_edges = []
-    for c in conns:
-        if c.source_id in node_ids and c.target_id in node_ids:
-            deg[c.source_id] += 1
-            deg[c.target_id] += 1
-            union_nodes(c.source_id, c.target_id)
-            raw_edges.append(c)
-
-    # Küme büyüklüğüne göre sırala ki büyük ağlar ana renkleri alsın
-    comp_sizes: Counter[str] = Counter()
-    for nid in node_ids:
-        comp_sizes[find_root(nid)] += 1
-    root_to_cid: dict[str, int] = {
-        root: idx for idx, (root, _) in enumerate(comp_sizes.most_common())
-    }
-
-    edges = [
-        {
-            "source": c.source_id,
-            "target": c.target_id,
-            "relationship_type": c.relationship_type.value,
-            "platforms": c.platforms or ["manual"],
-            "warmth_score": float(c.base_strength),
-            "mutual_friends_count": 0,
-            "cluster_id": root_to_cid[find_root(c.source_id)],
-            "cluster_color": CLUSTER_COLORS[root_to_cid[find_root(c.source_id)] % len(CLUSTER_COLORS)],
-        }
-        for c in raw_edges
-    ]
-
-    nodes = []
-    for p in profiles:
-        map_city = p.city
-        map_country = p.country
-        location_source = "explicit"
-
-        if not (map_city or "").strip() and not (map_country or "").strip():
-            # 1) Oluşturan üyenin konumu
-            owner = prof_map.get(p.created_by_id) if p.created_by_id else None
-            if owner and ((owner.city or "").strip() or (owner.country or "").strip()):
-                map_city = owner.city
-                map_country = owner.country
-                location_source = "network"
-            else:
-                # 2) Doğrudan bağlı komşulardan konumu bilinen ilk kişi
-                found_nb = None
-                for nid in neighbors_map.get(p.id, []):
-                    nb = prof_map.get(nid)
-                    if nb and ((nb.city or "").strip() or (nb.country or "").strip()):
-                        found_nb = nb
-                        break
-                if found_nb:
-                    map_city = found_nb.city
-                    map_country = found_nb.country
-                    location_source = "network"
-                else:
-                    # 3) Dil bilgisi üzerinden ülke tahmini
-                    inferred_country = None
-                    for lang in (p.languages or []):
-                        lk = (lang or "").strip().lower()
-                        if lk in LANGUAGE_COUNTRY_FALLBACK:
-                            inferred_country = LANGUAGE_COUNTRY_FALLBACK[lk]
-                            break
-                    if inferred_country:
-                        map_city = None
-                        map_country = inferred_country
-                        location_source = "language"
-                    else:
-                        map_city = None
-                        map_country = None
-                        location_source = "unlocated"
-
-        cid = root_to_cid[find_root(p.id)]
-        nodes.append(
-            {
-                "id": p.id,
-                "full_name": p.full_name,
-                "avatar_url": getattr(p, "avatar_url", None),
-                "profile_type": p.profile_type.value,
-                "job_title": p.job_title,
-                "company": p.company,
-                "city": p.city,
-                "country": p.country,
-                "map_city": map_city,
-                "map_country": map_country,
-                "location_source": location_source,
-                "languages": p.languages or [],
-                "sector": p.sector,
-                "is_notable": p.is_notable,
-                "is_verified": p.is_verified,
-                "degree": deg.get(p.id, 0),
-                "cluster_id": cid,
-                "cluster_color": CLUSTER_COLORS[cid % len(CLUSTER_COLORS)],
-                "is_self": False,
-            }
+    if accepts_gzip:
+        return Response(
+            content=gz_payload,
+            media_type="application/json",
+            headers={"Content-Encoding": "gzip", "Vary": "Accept-Encoding"},
         )
-    result = {"nodes": nodes, "edges": edges, "total_profiles": len(nodes), "total_clusters": len(root_to_cid)}
-    _ADMIN_SNAPSHOT_CACHE[cache_key] = (time.monotonic(), result)
-    return result
+    return Response(content=payload, media_type="application/json")
 
 
 @router.get("/global-network")
 def admin_global_network(
+    request: Request,
     cluster_id: Optional[int] = Query(default=None, ge=0),
     max_nodes: int = Query(default=220, ge=30, le=500),
     db: Session = Depends(get_db),
@@ -928,6 +1049,19 @@ def admin_global_network(
     sinir hücresi ağı (nöron-sinaps) şeklinde tek ekranda incelemesini sağlar.
     """
     import networkx as nx
+
+    net_cache_key = f"net:{cluster_id}:{max_nodes}"
+    accepts_gzip = "gzip" in (request.headers.get("accept-encoding") or "").lower()
+    if net_cache_key in _ADMIN_SNAPSHOT_CACHE:
+        ts, cached_net, gz_net = _ADMIN_SNAPSHOT_CACHE[net_cache_key]
+        if (time.monotonic() - ts) < _ADMIN_CACHE_TTL_SEC:
+            if accepts_gzip:
+                return Response(
+                    content=gz_net,
+                    media_type="application/json",
+                    headers={"Content-Encoding": "gzip", "Vary": "Accept-Encoding"},
+                )
+            return Response(content=cached_net, media_type="application/json")
 
     all_profiles = db.query(Profile).filter(Profile.is_hidden == False).all()
     prof_map = {p.id: p for p in all_profiles}
@@ -1132,13 +1266,23 @@ def admin_global_network(
             }
         )
 
-    return {
+    net_result = {
         "total_profiles": len(all_profiles),
         "total_clusters": len(clusters_meta),
         "clusters": clusters_meta[:20],
         "nodes": nodes_out,
         "edges": edges_out,
     }
+    net_payload = json.dumps(net_result, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    gz_net_payload = gzip.compress(net_payload, compresslevel=1)
+    _ADMIN_SNAPSHOT_CACHE[net_cache_key] = (time.monotonic(), net_payload, gz_net_payload)
+    if accepts_gzip:
+        return Response(
+            content=gz_net_payload,
+            media_type="application/json",
+            headers={"Content-Encoding": "gzip", "Vary": "Accept-Encoding"},
+        )
+    return Response(content=net_payload, media_type="application/json")
 
 
 @router.get("/scheduler-status")

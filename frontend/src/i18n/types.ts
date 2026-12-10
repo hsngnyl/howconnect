@@ -18,7 +18,8 @@ export type LanguageCode =
   | 'it'
   | 'th'
   | 'pl'
-  | 'nl';
+  | 'nl'
+  | 'fa';
 
 export interface LanguageMeta {
   code: LanguageCode;
@@ -48,6 +49,7 @@ export const SUPPORTED_LANGUAGES: LanguageMeta[] = [
   { code: 'th', name: 'Thai', nativeName: 'ไทย', dir: 'ltr' },
   { code: 'pl', name: 'Polish', nativeName: 'Polski', dir: 'ltr' },
   { code: 'nl', name: 'Dutch', nativeName: 'Nederlands', dir: 'ltr' },
+  { code: 'fa', name: 'Persian', nativeName: 'فارسی', dir: 'rtl' },
 ];
 
 export type TranslationKey =

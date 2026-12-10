@@ -3,6 +3,7 @@ import sys
 from pathlib import Path
 
 os.environ["DATABASE_URL"] = "sqlite:////tmp/test_connection_map.db"
+os.environ.setdefault("AUTO_DISCOVERY_INITIAL_DELAY_SECONDS", "3600")
 
 import pytest
 from fastapi.testclient import TestClient
@@ -246,11 +247,16 @@ def test_site_analytics_granularities(client: TestClient):
 def test_i18n_languages_and_country_detection(client: TestClient):
     langs = client.get("/api/v1/i18n/languages")
     assert langs.status_code == 200
-    assert len(langs.json()) == 20
+    assert len(langs.json()) == 21
+    assert any(l["code"] == "fa" and l["dir"] == "rtl" for l in langs.json())
 
     tr = client.get("/api/v1/i18n/detect?country=TR").json()
     assert tr["default_language"] == "tr"
     assert tr["has_multiple_official_languages"] is False
+
+    ir = client.get("/api/v1/i18n/detect?country=IR").json()
+    assert ir["default_language"] == "fa"
+    assert ir["has_multiple_official_languages"] is False
 
     ch = client.get("/api/v1/i18n/detect?country=CH").json()
     assert ch["has_multiple_official_languages"] is True
@@ -930,3 +936,102 @@ def test_zero_auth_autonomous_discovery_controls_and_crawler(client: TestClient,
         assert "devto" in (aylins[0].social_handles or {})
     finally:
         db.close()
+
+
+def test_member_global_map_masking_and_admin_indexed_connections(client: TestClient):
+    # Normal üye: 1., 2. ve 3. derece bağlantıların isimlerini ve derecelerini görür;
+    # 4+ derece / bağlantısız kişiler isimsiz görünür ve toplam kişi/bağlantı sayısı yöneticiyle aynıdır.
+    from app.core.database import SessionLocal
+    from app.models.entities import Profile, ProfileType
+    from app.repositories.graph_repository import graph_repo
+    from app.services.map_snapshot import invalidate_map_cache
+    from app.api.graph_search import invalidate_member_map_cache
+
+    # 4+ derece (bağlantısız) bir profil ekleyip isimsiz göründüğünü doğrulayalım
+    db = SessionLocal()
+    try:
+        distant = Profile(
+            full_name="Uzak Kişi Test",
+            profile_type=ProfileType.SHADOW,
+            city="Tokyo",
+            country="Japonya",
+            social_handles={"x": "uzakkisitest"},
+        )
+        db.add(distant)
+        db.commit()
+        db.refresh(distant)
+        graph_repo.upsert_node(distant)
+    finally:
+        db.close()
+    invalidate_map_cache()
+    invalidate_member_map_cache()
+
+    ahmet_headers = _login(client)
+    admin_headers = _login(client, "kontrol1", "Semah?098")
+
+    member_map = client.get("/api/v1/graph/global-map", headers=ahmet_headers)
+    assert member_map.status_code == 200
+    mdata = member_map.json()
+    assert mdata["degree_mode"] is True
+    assert len(mdata["nodes"]) >= 5
+    assert len(mdata["edges"]) >= 4
+
+    named_nodes = [n for n in mdata["nodes"] if n["connection_degree"] <= 3]
+    distant_nodes = [n for n in mdata["nodes"] if n["connection_degree"] >= 4]
+    assert len(named_nodes) >= 3
+    assert len(distant_nodes) >= 1
+    named_names = {n["full_name"] for n in named_nodes}
+    assert "Ahmet Yılmaz" in named_names
+    assert any(n["connection_degree"] == 1 for n in named_nodes)
+    assert any(n["connection_degree"] == 2 for n in named_nodes)
+    for n in distant_nodes:
+        assert n["full_name"] == ""
+        assert n["is_masked"] is True
+        assert n["avatar_url"] is None
+        assert n["company"] is None
+        assert n["job_title"] is None
+
+    # Yönetici: indekslenen bağlantılar ve kişi detayları tam görünür
+    conns_res = client.get("/api/v1/admin/indexed-connections?limit=50", headers=admin_headers)
+    assert conns_res.status_code == 200
+    cdata = conns_res.json()
+    assert cdata["total"] >= 4
+    first_conn = cdata["items"][0]
+    assert "source" in first_conn and "target" in first_conn
+    assert "platforms" in first_conn and "base_strength" in first_conn
+
+    prof_res = client.get("/api/v1/admin/indexed-profiles?sort=connections_desc&limit=10", headers=admin_headers)
+    assert prof_res.status_code == 200
+    pdata = prof_res.json()
+    assert pdata["total"] >= 5
+    first_pid = pdata["items"][0]["id"]
+    inspect_res = client.get(f"/api/v1/admin/indexed-profiles/{first_pid}", headers=admin_headers)
+    assert inspect_res.status_code == 200
+    idata = inspect_res.json()
+    assert "allow_path_visibility" in idata["profile"]
+    assert "consent_graph_processing" in idata["profile"]
+
+    # Kompakt harita formatı (100k+ ölçek için): yönetici ile normal kullanıcının gördüğü toplam kişi ve bağlantı sayısı AYNI olmalı
+    compact_admin = client.get("/api/v1/admin/global-map?compact=true&refresh=true", headers=admin_headers)
+    assert compact_admin.status_code == 200
+    ca = compact_admin.json()
+    assert ca["compact"] is True
+    assert ca["total_profiles"] >= 5
+    assert len(ca["packed_nodes"]) >= 5
+    assert all(row[1] != "" for row in ca["packed_nodes"])
+
+    compact_member = client.get("/api/v1/graph/global-map?compact=true", headers=ahmet_headers)
+    assert compact_member.status_code == 200
+    cm = compact_member.json()
+    assert cm["compact"] is True
+    assert cm["degree_mode"] is True
+    assert cm["total_profiles"] == ca["total_profiles"]
+    assert cm["total_connections"] == ca["total_connections"]
+    masked_rows = [row for row in cm["packed_nodes"] if ((row[5] >> 5) & 7) >= 4]
+    near_rows = [row for row in cm["packed_nodes"] if ((row[5] >> 5) & 7) <= 3]
+    assert len(masked_rows) >= 1
+    assert len(near_rows) >= 1
+    assert all(row[1] == "" for row in masked_rows)
+    assert all(row[1] != "" for row in near_rows)
+
+

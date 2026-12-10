@@ -1,8 +1,11 @@
+import asyncio
 from collections import defaultdict, deque
 from contextlib import asynccontextmanager
+import os
 import time
 from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.middleware.gzip import GZipMiddleware
 from fastapi.responses import JSONResponse
 from sqlalchemy import inspect, text
 
@@ -39,14 +42,30 @@ def _ensure_sqlite_columns() -> None:
             conn.execute(text("CREATE INDEX IF NOT EXISTS ix_profiles_created_by ON profiles (created_by_id)"))
             conn.execute(text("CREATE INDEX IF NOT EXISTS ix_profiles_notable ON profiles (is_notable, is_hidden)"))
             conn.execute(text("CREATE INDEX IF NOT EXISTS ix_profiles_city_country ON profiles (city, country)"))
+            conn.execute(text("CREATE INDEX IF NOT EXISTS ix_profiles_created_at ON profiles (created_at DESC)"))
     if "connections" in insp.get_table_names():
         with engine.begin() as conn:
             conn.execute(text("CREATE INDEX IF NOT EXISTS ix_connections_src_tgt ON connections (source_id, target_id)"))
             conn.execute(text("CREATE INDEX IF NOT EXISTS ix_connections_tgt_src ON connections (target_id, source_id)"))
+            conn.execute(text("CREATE INDEX IF NOT EXISTS ix_connections_created_at ON connections (created_at DESC)"))
+
+
+_GRAPH_READY = False
+
+
+def _rebuild_graph_in_thread() -> None:
+    global _GRAPH_READY
+    db = SessionLocal()
+    try:
+        graph_repo.rebuild_from_session(db)
+        _GRAPH_READY = True
+    finally:
+        db.close()
 
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
+    global _GRAPH_READY
     Base.metadata.create_all(bind=engine)
     _ensure_sqlite_columns()
     db = SessionLocal()
@@ -63,14 +82,22 @@ async def lifespan(app: FastAPI):
             sj.finished_at = datetime.now(timezone.utc)
             sj.error_message = "Sunucu yeniden başlatıldığı için oturum sonlandırıldı."
         db.commit()
-        profiles = db.query(Profile).all()
-        conns = db.query(Connection).all()
-        graph_repo.rebuild_from_db(profiles, conns)
+        if os.getenv("PYTEST_CURRENT_TEST"):
+            graph_repo.rebuild_from_session(db)
+            _GRAPH_READY = True
     finally:
         db.close()
+
+    graph_task: asyncio.Task | None = None
+    if not os.getenv("PYTEST_CURRENT_TEST"):
+        _GRAPH_READY = False
+        graph_task = asyncio.create_task(asyncio.to_thread(_rebuild_graph_in_thread))
+
     auto_sync_manager.start_periodic_scheduler()
     discovery_engine.start_loop()
     yield
+    if graph_task and not graph_task.done():
+        graph_task.cancel()
     await discovery_engine.stop_loop()
     await auto_sync_manager.shutdown()
 
@@ -81,18 +108,23 @@ app = FastAPI(
     lifespan=lifespan,
 )
 
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=settings.CORS_ORIGINS,
-    allow_origin_regex=r"^(https?://(localhost|127\.0\.0\.1)(:\d+)?|https://.*\.trycloudflare\.com|https://.*\.vercel\.app|https://.*\.pages\.dev|https://.*\.onrender\.com|chrome-extension://.*)$",
-    allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"],
-)
+app.add_middleware(GZipMiddleware, minimum_size=1000, compresslevel=1)
 
 _AUTH_RATE_BUCKETS: dict[str, deque[float]] = defaultdict(deque)
 _AUTH_RATE_LIMIT = 40  # 60 saniyede IP başına maks giriş/kayıt isteği
 _AUTH_RATE_WINDOW = 60.0
+
+
+def _resolve_client_ip(request: Request) -> str:
+    cf_ip = request.headers.get("cf-connecting-ip")
+    if cf_ip and cf_ip.strip():
+        return cf_ip.strip()
+    xff = request.headers.get("x-forwarded-for")
+    if xff:
+        first_ip = xff.split(",")[0].strip()
+        if first_ip:
+            return first_ip
+    return request.client.host if request.client else "unknown"
 
 
 @app.middleware("http")
@@ -102,7 +134,7 @@ async def security_and_rate_limit_middleware(request: Request, call_next):
         f"{settings.API_V1_PREFIX}/auth/login",
         f"{settings.API_V1_PREFIX}/auth/register",
     ):
-        client_ip = request.client.host if request.client else "unknown"
+        client_ip = _resolve_client_ip(request)
         if client_ip not in ("testclient",):
             now = time.monotonic()
             bucket = _AUTH_RATE_BUCKETS[client_ip]
@@ -121,6 +153,17 @@ async def security_and_rate_limit_middleware(request: Request, call_next):
     response.headers.setdefault("Referrer-Policy", "strict-origin-when-cross-origin")
     response.headers.setdefault("Permissions-Policy", "camera=(), microphone=(), geolocation=()")
     return response
+
+
+# CORSMiddleware en dışta çalışsın ki 429/500 gibi erken yanıtlar da CORS başlıklarını taşısın
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=settings.CORS_ORIGINS,
+    allow_origin_regex=r"^(https?://(localhost|127\.0\.0\.1)(:\d+)?|https://.*\.trycloudflare\.com|https://.*\.vercel\.app|https://.*\.pages\.dev|https://.*\.onrender\.com|chrome-extension://.*)$",
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
 
 
 app.include_router(auth.router, prefix=settings.API_V1_PREFIX)
@@ -145,6 +188,7 @@ def health_check():
         "status": "ok" if db_ok else "degraded",
         "service": settings.APP_NAME,
         "database": "connected" if db_ok else "error",
+        "graph_ready": _GRAPH_READY,
         "graph_nodes": graph_repo.graph.number_of_nodes(),
         "graph_edges": graph_repo.graph.number_of_edges(),
         "discovery_enabled": discovery_engine.enabled,

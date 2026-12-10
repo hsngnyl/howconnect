@@ -1,6 +1,7 @@
 from datetime import datetime, timezone
 from sqlalchemy.orm import Session
 
+from app.core.config import settings
 from app.core.security import hash_email, hash_password
 from app.models.entities import (
     Connection,
@@ -282,7 +283,7 @@ def seed_demo_data(db: Session) -> None:
 
 def ensure_admin_account(db: Session) -> Profile:
     """
-    Yönetici hesabını (kontrol1 / Semah?098) garanti altına alır ve
+    Yönetici hesabını (.env ayarlarından) garanti altına alır ve
     'ahmet@baglanti.dev' hesabını yalnızca normal kayıtlı üye olarak korur.
     """
     ahmet = db.query(Profile).filter(Profile.email == "ahmet@baglanti.dev").first()
@@ -290,19 +291,21 @@ def ensure_admin_account(db: Session) -> Profile:
         ahmet.is_admin = False
         db.add(ahmet)
 
+    admin_username = settings.ADMIN_USERNAME.strip().lower()
+    admin_email = settings.ADMIN_EMAIL.strip().lower()
     admin = (
         db.query(Profile)
-        .filter((Profile.username == "kontrol1") | (Profile.email == "kontrol1@howconnect.local"))
+        .filter((Profile.username == admin_username) | (Profile.email == admin_email))
         .first()
     )
     now = datetime.now(timezone.utc)
     if not admin:
         admin = Profile(
-            full_name="Sistem Yöneticisi (kontrol1)",
-            username="kontrol1",
-            email="kontrol1@howconnect.local",
-            email_hash=hash_email("kontrol1@howconnect.local"),
-            password_hash=hash_password("Semah?098"),
+            full_name=f"Sistem Yöneticisi ({admin_username})",
+            username=admin_username,
+            email=admin_email,
+            email_hash=hash_email(admin_email),
+            password_hash=hash_password(settings.ADMIN_PASSWORD),
             profile_type=ProfileType.REGISTERED,
             is_verified=True,
             is_admin=True,
@@ -315,11 +318,12 @@ def ensure_admin_account(db: Session) -> Profile:
             consent_timestamp=now,
         )
     else:
-        admin.username = "kontrol1"
+        admin.username = admin_username
         admin.is_admin = True
         admin.is_verified = True
         admin.profile_type = ProfileType.REGISTERED
-        admin.password_hash = hash_password("Semah?098")
+        if not admin.password_hash:
+            admin.password_hash = hash_password(settings.ADMIN_PASSWORD)
 
     db.add(admin)
     db.commit()
