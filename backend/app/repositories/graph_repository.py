@@ -1,5 +1,6 @@
 from abc import ABC, abstractmethod
 import gc
+import heapq
 import sys
 from typing import Any, Optional
 import networkx as nx
@@ -60,6 +61,36 @@ class NetworkXGraphRepository(GraphRepository):
 
     def __init__(self) -> None:
         self.graph = nx.Graph()
+        self._top_hub_ids: list[str] = []
+        self._visible_profile_count: int = 0
+        self._visible_edge_count: int = 0
+
+    def _recompute_summary_cache(self) -> None:
+        nodes = self.graph._node
+        vis_profs = 0
+        # 135k elemanlı liste yerine heapq.nlargest ile O(1) bellek
+        top_200 = heapq.nlargest(
+            200,
+            (
+                (
+                    1 if attrs.get("profile_type") == "REGISTERED" else 0,
+                    1 if attrs.get("is_notable") else 0,
+                    self.graph.degree(nid),
+                    nid,
+                )
+                for nid, attrs in nodes.items()
+                if not attrs.get("is_hidden", False)
+            ),
+        )
+        for attrs in nodes.values():
+            if not attrs.get("is_hidden", False):
+                vis_profs += 1
+        self._top_hub_ids = [h[3] for h in top_200]
+        self._visible_profile_count = vis_profs
+        self._visible_edge_count = sum(
+            1 for u, v in self.graph.edges()
+            if not nodes[u].get("is_hidden", False) and not nodes[v].get("is_hidden", False)
+        )
 
     def rebuild_from_db(self, profiles: list[Profile], connections: list[Connection]) -> None:
         self.graph.clear()
@@ -68,6 +99,7 @@ class NetworkXGraphRepository(GraphRepository):
         for c in connections:
             self.upsert_edge(c, refresh_weight=False)
         self._refresh_all_edge_weights()
+        self._recompute_summary_cache()
 
     def rebuild_from_session(self, db: Any) -> None:
         """Büyük veritabanlarında ORM nesnesi yaratmadan ve minimum RAM ile graf kurulumu yapar."""
@@ -84,20 +116,12 @@ class NetworkXGraphRepository(GraphRepository):
             Profile.blocked_user_ids,
             Profile.city,
             Profile.country,
-            Profile.avatar_url,
-            Profile.sector,
-            Profile.company,
-            Profile.job_title,
-            Profile.university,
             Profile.is_notable,
-            Profile.created_by_id,
-            Profile.languages,
         ).yield_per(10000)
 
         for r in prof_q:
             pt = intern(r.profile_type.value if hasattr(r.profile_type, "value") else str(r.profile_type))
             attrs: dict[str, Any] = {
-                "id": r.id,
                 "full_name": r.full_name,
                 "profile_type": pt,
             }
@@ -110,27 +134,13 @@ class NetworkXGraphRepository(GraphRepository):
             if not r.allow_intro_requests:
                 attrs["allow_intro_requests"] = False
             if r.blocked_user_ids:
-                attrs["blocked_user_ids"] = list(r.blocked_user_ids)
+                attrs["blocked_user_ids"] = tuple(r.blocked_user_ids)
             if r.city:
                 attrs["city"] = intern(r.city)
             if r.country:
                 attrs["country"] = intern(r.country)
-            if r.avatar_url:
-                attrs["avatar_url"] = r.avatar_url
-            if r.sector:
-                attrs["sector"] = intern(r.sector)
-            if r.company:
-                attrs["company"] = intern(r.company)
-            if r.job_title:
-                attrs["job_title"] = r.job_title
-            if r.university:
-                attrs["university"] = intern(r.university)
             if r.is_notable:
                 attrs["is_notable"] = True
-            if r.created_by_id:
-                attrs["created_by_id"] = intern(r.created_by_id)
-            if r.languages:
-                attrs["languages"] = [intern(str(l)) for l in r.languages]
             new_graph.add_node(r.id, **attrs)
 
         conn_q = db.query(
@@ -187,6 +197,7 @@ class NetworkXGraphRepository(GraphRepository):
             data["cost"] = round(1000.0 / max(1.0, warmth), 4)
 
         self.graph = new_graph
+        self._recompute_summary_cache()
         gc.collect()
 
     def upsert_node(self, profile: Profile) -> None:
@@ -404,19 +415,18 @@ class NetworkXGraphRepository(GraphRepository):
         if not self.graph.has_node(viewer_id):
             return {"nodes": [], "edges": [], "total_profiles": 0, "total_connections": 0, "degree_mode": True}
 
-        # Tüm görünür (is_hidden=False) profiller — yönetici ile aynı toplam sayı
-        visible_ids = [
-            nid for nid, attrs in self.graph.nodes(data=True)
-            if not attrs.get("is_hidden", False) or nid == viewer_id
-        ]
-        sub = self.graph.subgraph(visible_ids)
-        if not sub.has_node(viewer_id):
-            return {"nodes": [], "edges": [], "total_profiles": 0, "total_connections": 0, "degree_mode": True}
+        g = self.graph
+        g_nodes = g._node
+        if not self._visible_profile_count and g.number_of_nodes() > 0:
+            self._recompute_summary_cache()
 
-        total_visible_profiles = sub.number_of_nodes()
-        total_visible_connections = sub.number_of_edges()
+        total_visible_profiles = self._visible_profile_count or g.number_of_nodes()
+        total_visible_connections = self._visible_edge_count or g.number_of_edges()
 
-        # 1) 1., 2. ve 3. derece bağlantıları BFS ile derece bilgisiyle topla
+        def _is_vis(nid: str) -> bool:
+            return nid == viewer_id or not g_nodes[nid].get("is_hidden", False)
+
+        # 1) 1., 2. ve 3. derece bağlantıları doğrudan self.graph üzerinde BFS ile topla (kopya/alt-graf yok)
         own_budget = max(60, int(max_nodes * 0.7))
         hop_dist: dict[str, int] = {viewer_id: 0}
         visited: set[str] = {viewer_id}
@@ -425,7 +435,11 @@ class NetworkXGraphRepository(GraphRepository):
         for cur_depth in range(1, max_named_depth + 1):
             next_frontier = []
             for u in frontier:
-                nbs = sorted(sub.neighbors(u), key=lambda x: sub.degree(x), reverse=True)
+                nbs = sorted(
+                    (nb for nb in g.neighbors(u) if _is_vis(nb)),
+                    key=lambda x: g.degree(x),
+                    reverse=True,
+                )
                 for v in nbs:
                     if v not in hop_dist:
                         hop_dist[v] = cur_depth
@@ -436,40 +450,23 @@ class NetworkXGraphRepository(GraphRepository):
             if not frontier:
                 break
 
-        # 2) Kalan kotayla sistemdeki daha uzak (4+ derece / bağlantısız) kişileri isimsiz olarak ekle
+        # 2) Kalan kotayı önceden hesaplanmış en merkezi düğümlerden doldur (O(1) bellek)
         if len(visited) < max_nodes:
-            other_candidates = [
-                nid for nid in sub.nodes() if nid not in visited
-            ]
-            other_candidates.sort(
-                key=lambda nid: (
-                    1 if hop_dist.get(nid, 4) <= 3 else 0,
-                    1 if sub.nodes[nid].get("profile_type") == "REGISTERED" else 0,
-                    1 if sub.nodes[nid].get("is_notable") else 0,
-                    sub.degree(nid),
-                ),
-                reverse=True,
-            )
-            top_external_hubs = other_candidates[:20]
-            for hub in top_external_hubs:
+            for hub in self._top_hub_ids:
                 if len(visited) >= max_nodes:
                     break
+                if not g.has_node(hub) or not _is_vis(hub):
+                    continue
                 visited.add(hub)
-                hub_nbs = sorted(sub.neighbors(hub), key=lambda x: sub.degree(x), reverse=True)
                 added_nbs = 0
-                for nb in hub_nbs:
+                for nb in g.neighbors(hub):
                     if len(visited) >= max_nodes or added_nbs >= 6:
                         break
-                    if nb not in visited:
+                    if nb not in visited and _is_vis(nb):
                         visited.add(nb)
                         added_nbs += 1
 
-            for cand in other_candidates:
-                if len(visited) >= max_nodes:
-                    break
-                visited.add(cand)
-
-        ego = sub.subgraph(visited)
+        ego = g.subgraph(visited)
         nodes = []
         for nid, attrs in ego.nodes(data=True):
             blocked = attrs.get("blocked_user_ids") or []
@@ -494,7 +491,7 @@ class NetworkXGraphRepository(GraphRepository):
                     "sector": attrs.get("sector"),
                     "is_notable": attrs.get("is_notable", False),
                     "is_verified": attrs.get("is_verified", False),
-                    "degree": sub.degree(nid),
+                    "degree": g.degree(nid),
                     "is_self": nid == viewer_id,
                     "is_own_network": is_named,
                     "is_masked": is_masked,
@@ -512,7 +509,7 @@ class NetworkXGraphRepository(GraphRepository):
                     "source": u,
                     "target": v,
                     "relationship_type": e.get("relationship_type", "ACQUAINTANCE"),
-                    "platforms": e.get("platforms", ["manual"]),
+                    "platforms": list(e.get("platforms", ["manual"])),
                     "warmth_score": e.get("warmth_score", 40.0),
                     "mutual_friends_count": e.get("mutual_friends_count", 0),
                     "is_own_network": edge_deg <= 3,

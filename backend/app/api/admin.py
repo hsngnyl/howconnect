@@ -1063,24 +1063,40 @@ def admin_global_network(
                 )
             return Response(content=cached_net, media_type="application/json")
 
-    all_profiles = db.query(Profile).filter(Profile.is_hidden == False).all()
-    prof_map = {p.id: p for p in all_profiles}
-    all_conns = db.query(Connection).all()
+    if graph_repo.graph.number_of_nodes() >= 1000:
+        g = graph_repo.graph
+        g_nodes = g._node
+        is_vis_fn = lambda nid: not g_nodes[nid].get("is_hidden", False)
+        total_vis_profiles = sum(1 for nid in g_nodes if is_vis_fn(nid))
+        raw_components = sorted(
+            (c for c in nx.connected_components(g) if any(is_vis_fn(nid) for nid in c)),
+            key=lambda comp: len(comp),
+            reverse=True,
+        )
+        get_ptype = lambda nid: g_nodes[nid].get("profile_type", "SHADOW")
+        get_name = lambda nid: g_nodes[nid].get("full_name", "")
+    else:
+        all_profiles = db.query(Profile).filter(Profile.is_hidden == False).all()
+        prof_map = {p.id: p for p in all_profiles}
+        all_conns = db.query(Connection).all()
 
-    g = nx.Graph()
-    for p in all_profiles:
-        g.add_node(p.id)
-    for c in all_conns:
-        if c.source_id in prof_map and c.target_id in prof_map:
-            g.add_edge(
-                c.source_id,
-                c.target_id,
-                relationship_type=c.relationship_type.value,
-                platforms=c.platforms or ["manual"],
-                warmth_score=float(c.base_strength),
-            )
+        g = nx.Graph()
+        for p in all_profiles:
+            g.add_node(p.id)
+        for c in all_conns:
+            if c.source_id in prof_map and c.target_id in prof_map:
+                g.add_edge(
+                    c.source_id,
+                    c.target_id,
+                    relationship_type=c.relationship_type.value,
+                    platforms=c.platforms or ["manual"],
+                    warmth_score=float(c.base_strength),
+                )
+        total_vis_profiles = len(all_profiles)
+        raw_components = sorted(nx.connected_components(g), key=lambda comp: len(comp), reverse=True)
+        get_ptype = lambda nid: prof_map[nid].profile_type.value
+        get_name = lambda nid: prof_map[nid].full_name
 
-    raw_components = sorted(nx.connected_components(g), key=lambda comp: len(comp), reverse=True)
     clusters_meta = []
     node_to_cluster: dict[str, int] = {}
 
@@ -1092,15 +1108,15 @@ def admin_global_network(
         hub_id = max(
             comp_list,
             key=lambda nid: (
-                1 if prof_map[nid].profile_type == ProfileType.REGISTERED else 0,
+                1 if get_ptype(nid) == "REGISTERED" else 0,
                 g.degree(nid),
             ),
         )
-        reg_cnt = sum(1 for nid in comp_list if prof_map[nid].profile_type == ProfileType.REGISTERED)
+        reg_cnt = sum(1 for nid in comp_list if get_ptype(nid) == "REGISTERED")
         clusters_meta.append(
             {
                 "cluster_id": idx,
-                "label": prof_map[hub_id].full_name,
+                "label": get_name(hub_id),
                 "hub_id": hub_id,
                 "size": len(comp_list),
                 "registered_count": reg_cnt,
@@ -1119,7 +1135,7 @@ def admin_global_network(
         seçim yapar; ortak köprü düğümlere öncelik verir.
         """
         regs = sorted(
-            [nid for nid in comp_nodes if prof_map[nid].profile_type == ProfileType.REGISTERED],
+            [nid for nid in comp_nodes if get_ptype(nid) == "REGISTERED"],
             key=lambda nid: g.degree(nid),
             reverse=True,
         )
@@ -1225,9 +1241,16 @@ def admin_global_network(
                         selected_ids.append(nid)
                         remaining_budget -= 1
 
+    selected_profiles = {
+        p.id: p
+        for p in db.query(Profile).filter(Profile.id.in_(selected_ids)).all()
+    } if selected_ids else {}
+
     nodes_out = []
     for nid in selected_ids:
-        p = prof_map[nid]
+        p = selected_profiles.get(nid)
+        if not p:
+            continue
         cid = node_to_cluster.get(nid, 0)
         deg_val = int(g.degree(nid))
         is_major_hub = (
@@ -1260,14 +1283,14 @@ def admin_global_network(
                 "source": u,
                 "target": v,
                 "relationship_type": attrs.get("relationship_type", "ACQUAINTANCE"),
-                "platforms": attrs.get("platforms", ["manual"]),
+                "platforms": list(attrs.get("platforms", ["manual"])),
                 "warmth_score": attrs.get("warmth_score", 40.0),
                 "cluster_color": CLUSTER_COLORS[cid % len(CLUSTER_COLORS)],
             }
         )
 
     net_result = {
-        "total_profiles": len(all_profiles),
+        "total_profiles": total_vis_profiles,
         "total_clusters": len(clusters_meta),
         "clusters": clusters_meta[:20],
         "nodes": nodes_out,
