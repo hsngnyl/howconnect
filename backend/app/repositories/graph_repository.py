@@ -1,4 +1,6 @@
 from abc import ABC, abstractmethod
+import gc
+import sys
 from typing import Any, Optional
 import networkx as nx
 
@@ -68,9 +70,10 @@ class NetworkXGraphRepository(GraphRepository):
         self._refresh_all_edge_weights()
 
     def rebuild_from_session(self, db: Any) -> None:
-        """Büyük veritabanlarında ORM nesnesi yaratmadan sadece graf sütunlarını okuyarak hızlı kurulum yapar."""
+        """Büyük veritabanlarında ORM nesnesi yaratmadan ve minimum RAM ile graf kurulumu yapar."""
         new_graph = nx.Graph()
-        prof_rows = db.query(
+        intern = sys.intern
+        prof_q = db.query(
             Profile.id,
             Profile.full_name,
             Profile.profile_type,
@@ -89,42 +92,59 @@ class NetworkXGraphRepository(GraphRepository):
             Profile.is_notable,
             Profile.created_by_id,
             Profile.languages,
-        ).all()
-        for r in prof_rows:
-            pt = r.profile_type.value if hasattr(r.profile_type, "value") else r.profile_type
-            new_graph.add_node(
-                r.id,
-                id=r.id,
-                full_name=r.full_name,
-                profile_type=pt,
-                is_verified=r.is_verified,
-                is_hidden=r.is_hidden,
-                allow_path_visibility=r.allow_path_visibility,
-                allow_intro_requests=r.allow_intro_requests,
-                blocked_user_ids=list(r.blocked_user_ids or []),
-                city=r.city,
-                country=r.country,
-                avatar_url=r.avatar_url,
-                sector=r.sector,
-                company=r.company,
-                job_title=r.job_title,
-                university=r.university,
-                is_notable=r.is_notable,
-                created_by_id=r.created_by_id,
-                languages=list(r.languages or []),
-            )
+        ).yield_per(10000)
 
-        conn_rows = db.query(
+        for r in prof_q:
+            pt = intern(r.profile_type.value if hasattr(r.profile_type, "value") else str(r.profile_type))
+            attrs: dict[str, Any] = {
+                "id": r.id,
+                "full_name": r.full_name,
+                "profile_type": pt,
+            }
+            if r.is_verified:
+                attrs["is_verified"] = True
+            if r.is_hidden:
+                attrs["is_hidden"] = True
+            if not r.allow_path_visibility:
+                attrs["allow_path_visibility"] = False
+            if not r.allow_intro_requests:
+                attrs["allow_intro_requests"] = False
+            if r.blocked_user_ids:
+                attrs["blocked_user_ids"] = list(r.blocked_user_ids)
+            if r.city:
+                attrs["city"] = intern(r.city)
+            if r.country:
+                attrs["country"] = intern(r.country)
+            if r.avatar_url:
+                attrs["avatar_url"] = r.avatar_url
+            if r.sector:
+                attrs["sector"] = intern(r.sector)
+            if r.company:
+                attrs["company"] = intern(r.company)
+            if r.job_title:
+                attrs["job_title"] = r.job_title
+            if r.university:
+                attrs["university"] = intern(r.university)
+            if r.is_notable:
+                attrs["is_notable"] = True
+            if r.created_by_id:
+                attrs["created_by_id"] = intern(r.created_by_id)
+            if r.languages:
+                attrs["languages"] = [intern(str(l)) for l in r.languages]
+            new_graph.add_node(r.id, **attrs)
+
+        conn_q = db.query(
             Connection.source_id,
             Connection.target_id,
             Connection.relationship_type,
             Connection.base_strength,
             Connection.platforms,
-        ).all()
-        for c in conn_rows:
+        ).yield_per(10000)
+
+        for c in conn_q:
             if not new_graph.has_node(c.source_id) or not new_graph.has_node(c.target_id):
                 continue
-            rel_val = (
+            rel_val = intern(
                 c.relationship_type.value
                 if hasattr(c.relationship_type, "value")
                 else str(c.relationship_type)
@@ -132,10 +152,10 @@ class NetworkXGraphRepository(GraphRepository):
             base_strength = c.base_strength or RELATIONSHIP_BASE_STRENGTH.get(
                 RelationshipType(rel_val), 40
             )
-            platforms = list(dict.fromkeys(c.platforms or ["manual"]))
+            platforms = tuple(dict.fromkeys(intern(str(p)) for p in (c.platforms or ["manual"])))
             if new_graph.has_edge(c.source_id, c.target_id):
                 existing = new_graph[c.source_id][c.target_id]
-                merged_platforms = list(dict.fromkeys(existing.get("platforms", []) + platforms))
+                merged_platforms = tuple(dict.fromkeys(list(existing.get("platforms", ())) + list(platforms)))
                 if base_strength < existing.get("base_strength", 0):
                     base_strength = existing["base_strength"]
                     rel_val = existing["relationship_type"]
@@ -151,19 +171,23 @@ class NetworkXGraphRepository(GraphRepository):
                 cost=1000.0 / max(1.0, float(base_strength)),
             )
 
-        # Komşu kümelerini bir kez oluşturarak ortak arkadaş ağırlıklarını hızlı hesapla
-        adj_sets = {n: set(new_graph.neighbors(n)) for n in new_graph.nodes()}
+        # Ekstra adj_sets sözlüğü kurmadan doğrudan NetworkX _adj üzerinden ortak arkadaş hesapla
+        adj = new_graph._adj
         for u, v, data in new_graph.edges(data=True):
-            nu = adj_sets[u]
-            nv = adj_sets[v]
-            mutual = len(nu & nv) if len(nu) <= len(nv) else len(nv & nu)
-            extra_platforms = max(0, len(data.get("platforms", [])) - 1)
+            nu = adj[u]
+            nv = adj[v]
+            if len(nu) <= len(nv):
+                mutual = sum(1 for k in nu if k in nv)
+            else:
+                mutual = sum(1 for k in nv if k in nu)
+            extra_platforms = max(0, len(data.get("platforms", ())) - 1)
             warmth = min(135.0, float(data.get("base_strength", 40) + extra_platforms * 10 + min(25, mutual * 4)))
             data["mutual_friends_count"] = mutual
             data["warmth_score"] = round(warmth, 1)
             data["cost"] = round(1000.0 / max(1.0, warmth), 4)
 
         self.graph = new_graph
+        gc.collect()
 
     def upsert_node(self, profile: Profile) -> None:
         self.graph.add_node(

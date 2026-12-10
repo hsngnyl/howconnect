@@ -122,7 +122,7 @@ def _compute_base_map_data(db: Session, use_graph_repo: bool = True) -> dict[str
             if s in prof_map and t in prof_map:
                 conn_pairs.append((s, t))
 
-    neighbors_map: dict[str, set[str]] = {}
+    neighbors_map: dict[str, Any] = {}
     parent: dict[str, str] = {pid: pid for pid in prof_map}
 
     def find_root(x: str) -> str:
@@ -132,9 +132,13 @@ def _compute_base_map_data(db: Session, use_graph_repo: bool = True) -> dict[str
         return x
 
     deg: Counter[str] = Counter()
+    use_existing_adj = use_graph_repo and graph_repo.graph.number_of_nodes() >= 1000
+    if use_existing_adj:
+        neighbors_map = graph_repo.graph._adj
     for s, t in conn_pairs:
-        neighbors_map.setdefault(s, set()).add(t)
-        neighbors_map.setdefault(t, set()).add(s)
+        if not use_existing_adj:
+            neighbors_map.setdefault(s, set()).add(t)
+            neighbors_map.setdefault(t, set()).add(s)
         deg[s] += 1
         deg[t] += 1
         ra, rb = find_root(s), find_root(t)
@@ -227,7 +231,7 @@ def _compute_base_map_data(db: Session, use_graph_repo: bool = True) -> dict[str
             | (2 if is_notable else 0)
             | (4 if is_verified else 0)
         )
-        blocked_set = set(blocked) if blocked else set()
+        blocked_set = tuple(blocked) if blocked else ()
         nodes_meta.append((pid, full_name, lidx, d, cidx, base_flags, allow_vis, blocked_set))
         admin_packed_nodes.append([pid, full_name, lidx, d, cidx, base_flags | 8])
 
