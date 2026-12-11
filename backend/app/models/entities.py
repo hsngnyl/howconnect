@@ -65,7 +65,7 @@ class Profile(Base):
     __tablename__ = "profiles"
 
     id = Column(String(36), primary_key=True, default=_uuid)
-    full_name = Column(String(200), nullable=False, index=True)
+    full_name = Column(String(500), nullable=False, index=True)
     username = Column(String(100), unique=True, nullable=True, index=True)
     email = Column(String(255), unique=True, nullable=True, index=True)
     email_hash = Column(String(64), nullable=True, index=True)
@@ -78,7 +78,7 @@ class Profile(Base):
     verification_badges = Column(JSON, default=list, nullable=False)
 
     # Kimlik eşleştirme sinyalleri
-    avatar_url = Column(String(500), nullable=True)
+    avatar_url = Column(String(1000), nullable=True)
     social_handles = Column(JSON, default=dict, nullable=False)
     languages = Column(JSON, default=list, nullable=False)
     city = Column(String(120), nullable=True, index=True)
@@ -86,9 +86,9 @@ class Profile(Base):
 
     # Hedefe göre arama alanları
     sector = Column(String(120), nullable=True, index=True)
-    company = Column(String(160), nullable=True, index=True)
-    job_title = Column(String(160), nullable=True, index=True)
-    university = Column(String(160), nullable=True, index=True)
+    company = Column(String(500), nullable=True, index=True)
+    job_title = Column(String(500), nullable=True, index=True)
+    university = Column(String(500), nullable=True, index=True)
     is_notable = Column(Boolean, default=False, nullable=False)
 
     # Gizlilik ayarları

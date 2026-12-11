@@ -82,6 +82,9 @@ def migrate(sqlite_path: Path, pg_url: str, batch_size: int = 2000) -> None:
     print(f"[1/4] Creating schema on PostgreSQL...")
     sa_engine = create_engine(pg_url, pool_pre_ping=True)
     Base.metadata.create_all(bind=sa_engine)
+    with sa_engine.begin() as conn:
+        for col, size in [("full_name", 500), ("company", 500), ("job_title", 500), ("university", 500), ("avatar_url", 1000)]:
+            conn.execute(text(f'ALTER TABLE profiles ALTER COLUMN "{col}" TYPE VARCHAR({size})'))
     sa_engine.dispose()
 
     sq_conn = sqlite3.connect(str(sqlite_path))
