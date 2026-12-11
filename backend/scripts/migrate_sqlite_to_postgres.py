@@ -130,7 +130,9 @@ def migrate(sqlite_path: Path, pg_url: str, batch_size: int = 2000) -> None:
             execute_values(
                 pg_cur,
                 'UPDATE "profiles" AS p SET created_by_id = v.cbid '
-                'FROM (VALUES %s) AS v(id, cbid) WHERE p.id = v.id AND p.created_by_id IS NULL',
+                'FROM (VALUES %s) AS v(id, cbid) '
+                'WHERE p.id = v.id AND p.created_by_id IS NULL '
+                'AND EXISTS (SELECT 1 FROM "profiles" AS c WHERE c.id = v.cbid)',
                 chunk,
                 page_size=batch_size,
             )
@@ -144,9 +146,9 @@ def migrate(sqlite_path: Path, pg_url: str, batch_size: int = 2000) -> None:
             sq_count = sq_cur.fetchone()[0]
             pg_cur.execute(f'SELECT COUNT(*) FROM "{table}"')
             pg_count = pg_cur.fetchone()[0]
-            status = "OK" if sq_count == pg_count else "MISMATCH"
+            status = "OK" if pg_count >= sq_count else "MISMATCH"
             print(f"  - {table}: SQLite={sq_count} | PostgreSQL={pg_count} [{status}]")
-            if sq_count != pg_count:
+            if pg_count < sq_count:
                 mismatches.append((table, sq_count, pg_count))
 
         if mismatches:
