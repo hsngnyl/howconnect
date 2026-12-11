@@ -1,10 +1,13 @@
 from collections import Counter
+from difflib import SequenceMatcher
 import gzip
 import json
 import threading
 import time
+import unicodedata
 from typing import Optional
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
+from sqlalchemy import and_, or_
 from sqlalchemy.orm import Session
 
 from app.api.deps import get_current_user
@@ -206,29 +209,138 @@ def get_member_global_map(
     return Response(content=payload, media_type="application/json")
 
 
+_TR_TRANS = str.maketrans("çğıöşüÇĞİÖŞÜ", "cgiosuCGIOSU")
+
+
+def _normalize_text(text: str) -> str:
+    s = (text or "").translate(_TR_TRANS)
+    s = unicodedata.normalize("NFKD", s)
+    s = "".join(ch for ch in s if not unicodedata.combining(ch))
+    return " ".join(s.lower().split())
+
+
+def _score_name_similarity(norm_q: str, q_tokens: list[str], candidate_name: str, degree: int = 0) -> float:
+    norm_name = _normalize_text(candidate_name)
+    if not norm_name or not norm_q:
+        return 0.0
+    if norm_q == norm_name:
+        return 1.0
+    if norm_q in norm_name:
+        score = 0.90 if norm_name.startswith(norm_q) else 0.85
+    else:
+        name_tokens = norm_name.split()
+        if q_tokens and all(any(nt.startswith(qt) or qt in nt for nt in name_tokens) for qt in q_tokens):
+            score = 0.82
+        else:
+            full_ratio = SequenceMatcher(None, norm_q, norm_name).ratio()
+            token_best = 0.0
+            if q_tokens and name_tokens:
+                per_tok = [max(SequenceMatcher(None, qt, nt).ratio() for nt in name_tokens) for qt in q_tokens]
+                token_best = sum(per_tok) / len(per_tok)
+            score = max(full_ratio, token_best * 0.95)
+    if score < 0.54:
+        return 0.0
+    if degree > 0:
+        score = min(0.99, score + 0.03)
+    return round(score, 3)
+
+
 @router.get("/profiles", response_model=list[ProfileOut])
 def search_profiles(
     q: Optional[str] = Query(None, description="Ad-soyad, şirket veya unvan araması"),
     db: Session = Depends(get_db),
     current_user: Profile = Depends(get_current_user),
 ):
-    query = db.query(Profile).filter(
-        Profile.id != current_user.id,
-        Profile.is_hidden == False,
-    )
-    if q and q.strip():
-        like = f"%{q.strip()}%"
-        query = query.filter(
-            (Profile.full_name.ilike(like))
-            | (Profile.company.ilike(like))
-            | (Profile.job_title.ilike(like))
-            | (Profile.sector.ilike(like))
-        )
-    profiles = query.limit(40).all()
-    if q and q.strip():
-        record_event(db, "PERSON_SEARCH", user=current_user, metadata={"query": q.strip()})
-    filtered = [p for p in profiles if current_user.id not in (p.blocked_user_ids or [])]
-    return [ProfileOut.model_validate(p) for p in filtered]
+    q_clean = (q or "").strip()
+    base_filter = (Profile.id != current_user.id, Profile.is_hidden == False)
+
+    exact_profiles: list[Profile] = []
+    if q_clean:
+        tokens = [t for t in q_clean.split() if t]
+        if len(tokens) > 1:
+            name_all_tokens = and_(*(Profile.full_name.ilike(f"%{t}%") for t in tokens))
+            like = f"%{q_clean}%"
+            exact_profiles = (
+                db.query(Profile)
+                .filter(*base_filter)
+                .filter(
+                    name_all_tokens
+                    | Profile.company.ilike(like)
+                    | Profile.job_title.ilike(like)
+                    | Profile.sector.ilike(like)
+                    | Profile.username.ilike(like)
+                )
+                .limit(40)
+                .all()
+            )
+        else:
+            like = f"%{q_clean}%"
+            exact_profiles = (
+                db.query(Profile)
+                .filter(*base_filter)
+                .filter(
+                    Profile.full_name.ilike(like)
+                    | Profile.username.ilike(like)
+                    | Profile.company.ilike(like)
+                    | Profile.job_title.ilike(like)
+                    | Profile.sector.ilike(like)
+                )
+                .limit(40)
+                .all()
+            )
+    else:
+        exact_profiles = db.query(Profile).filter(*base_filter).limit(40).all()
+
+    results: list[ProfileOut] = []
+    seen_ids: set[str] = set()
+    for p in exact_profiles:
+        if current_user.id in (p.blocked_user_ids or []):
+            continue
+        seen_ids.add(p.id)
+        results.append(ProfileOut.model_validate(p))
+
+    # Tam/alt-dize eşleşmesi azsa veya yoksa: Türkçe-duyarsız ve benzer-isim (fuzzy) önerileri ekle
+    if q_clean and len(results) < 12:
+        norm_q = _normalize_text(q_clean)
+        q_tokens = [t for t in norm_q.split() if len(t) >= 2]
+        scored: list[tuple[float, str]] = []
+
+        if graph_repo.graph.number_of_nodes() > 0:
+            g = graph_repo.graph
+            for nid, attrs in g.nodes(data=True):
+                if nid == current_user.id or nid in seen_ids or attrs.get("is_hidden"):
+                    continue
+                fname = attrs.get("full_name") or ""
+                s = _score_name_similarity(norm_q, q_tokens, fname, degree=g.degree(nid))
+                if s > 0:
+                    scored.append((s, nid))
+        else:
+            fallback_rows = db.query(Profile.id, Profile.full_name).filter(*base_filter).limit(1000).all()
+            for pid, fname in fallback_rows:
+                if pid in seen_ids:
+                    continue
+                s = _score_name_similarity(norm_q, q_tokens, fname or "", degree=0)
+                if s > 0:
+                    scored.append((s, pid))
+
+        if scored:
+            scored.sort(key=lambda x: -x[0])
+            top_pairs = scored[:20]
+            score_map = {nid: sc for sc, nid in top_pairs}
+            fuzzy_rows = db.query(Profile).filter(Profile.id.in_(list(score_map.keys())), *base_filter).all()
+            fuzzy_by_id = {p.id: p for p in fuzzy_rows}
+            for _, nid in top_pairs:
+                p = fuzzy_by_id.get(nid)
+                if not p or current_user.id in (p.blocked_user_ids or []):
+                    continue
+                out = ProfileOut.model_validate(p)
+                out.is_fuzzy_match = True
+                out.match_score = score_map[nid]
+                results.append(out)
+
+    if q_clean:
+        record_event(db, "PERSON_SEARCH", user=current_user, metadata={"query": q_clean})
+    return results
 
 
 @router.get("/paths/{target_id}", response_model=PathSearchResponse)
@@ -291,6 +403,23 @@ def goal_based_search(
         query = query.filter(Profile.country.ilike(f"%{country.strip()}%"))
     if is_notable is not None:
         query = query.filter(Profile.is_notable == is_notable)
+
+    if q and q.strip():
+        q_tokens = [t for t in q.strip().split() if len(t) > 1]
+        if q_tokens:
+            token_clauses = [
+                or_(
+                    Profile.full_name.ilike(f"%{tok}%"),
+                    Profile.job_title.ilike(f"%{tok}%"),
+                    Profile.sector.ilike(f"%{tok}%"),
+                    Profile.company.ilike(f"%{tok}%"),
+                    Profile.university.ilike(f"%{tok}%"),
+                    Profile.city.ilike(f"%{tok}%"),
+                    Profile.country.ilike(f"%{tok}%"),
+                )
+                for tok in q_tokens[:5]
+            ]
+            query = query.filter(or_(*token_clauses))
 
     candidates = query.limit(200).all()
     if q and q.strip():

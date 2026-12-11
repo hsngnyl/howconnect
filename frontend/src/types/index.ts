@@ -41,6 +41,8 @@ export interface Profile {
   allow_path_visibility: boolean;
   allow_intro_requests: boolean;
   is_masked?: boolean;
+  is_fuzzy_match?: boolean;
+  match_score?: number | null;
 }
 
 export interface NetworkStats {

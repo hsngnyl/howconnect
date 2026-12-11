@@ -92,6 +92,8 @@ class ProfileOut(BaseModel):
     allow_intro_requests: bool = True
     blocked_user_ids: list[str] = Field(default_factory=list)
     is_masked: bool = False
+    is_fuzzy_match: bool = False
+    match_score: Optional[float] = None
 
     class Config:
         from_attributes = True
