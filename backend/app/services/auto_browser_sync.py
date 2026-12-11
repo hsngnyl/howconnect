@@ -1936,7 +1936,9 @@ class AutoBrowserSyncManager:
         self._last_sweep_at: str | None = None
         self._last_sweep_triggered: int = 0
         self._interval_minutes: int = int(os.getenv("AUTO_SYNC_INTERVAL_MINUTES", "180"))
-        self._bg_semaphore: asyncio.Semaphore = asyncio.Semaphore(2)
+        self._bg_semaphore: asyncio.Semaphore = asyncio.Semaphore(
+            max(1, int(os.getenv("AUTO_SYNC_CONCURRENCY", "1")))
+        )
         self._scheduler_enabled: bool = True
         self._session_health: dict[str, dict[str, Any]] = {}
         self._open_api_running: set[str] = set()
@@ -1956,6 +1958,13 @@ class AutoBrowserSyncManager:
                     "--disable-blink-features=AutomationControlled",
                     "--no-sandbox",
                     "--disable-dev-shm-usage",
+                    "--disable-gpu",
+                    "--disable-extensions",
+                    "--disable-background-networking",
+                    "--disable-sync",
+                    "--metrics-recording-only",
+                    "--mute-audio",
+                    "--no-first-run",
                 ],
             )
             return self._browser

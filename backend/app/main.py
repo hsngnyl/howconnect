@@ -20,30 +20,32 @@ from app.services.auto_discovery import discovery_engine
 from app.services.seed import ensure_admin_account, seed_demo_data
 
 
-def _ensure_sqlite_columns() -> None:
-    """Mevcut SQLite veritabanı dosyası varsa yeni eklenen sütunları güvenle tamamlar."""
-    if not settings.DATABASE_URL.startswith("sqlite"):
-        return
+def _ensure_db_indexes_and_columns() -> None:
+    """Mevcut SQLite/PostgreSQL veritabanında gerekli sütun ve indeksleri güvenle tamamlar."""
+    is_sqlite = settings.DATABASE_URL.startswith("sqlite")
     insp = inspect(engine)
-    if "profiles" in insp.get_table_names():
-        cols = {c["name"] for c in insp.get_columns("profiles")}
+    tables = set(insp.get_table_names())
+    if "profiles" in tables:
+        if is_sqlite:
+            cols = {c["name"] for c in insp.get_columns("profiles")}
+            with engine.begin() as conn:
+                if "is_admin" not in cols:
+                    conn.execute(text("ALTER TABLE profiles ADD COLUMN is_admin BOOLEAN NOT NULL DEFAULT 0"))
+                if "username" not in cols:
+                    conn.execute(text("ALTER TABLE profiles ADD COLUMN username VARCHAR(100)"))
+                    conn.execute(text("CREATE UNIQUE INDEX IF NOT EXISTS ix_profiles_username ON profiles (username)"))
+                if "languages" not in cols:
+                    conn.execute(text("ALTER TABLE profiles ADD COLUMN languages JSON NOT NULL DEFAULT '[]'"))
+                if "avatar_url" not in cols:
+                    conn.execute(text("ALTER TABLE profiles ADD COLUMN avatar_url VARCHAR(500)"))
         with engine.begin() as conn:
-            if "is_admin" not in cols:
-                conn.execute(text("ALTER TABLE profiles ADD COLUMN is_admin BOOLEAN NOT NULL DEFAULT 0"))
-            if "username" not in cols:
-                conn.execute(text("ALTER TABLE profiles ADD COLUMN username VARCHAR(100)"))
-                conn.execute(text("CREATE UNIQUE INDEX IF NOT EXISTS ix_profiles_username ON profiles (username)"))
-            if "languages" not in cols:
-                conn.execute(text("ALTER TABLE profiles ADD COLUMN languages JSON NOT NULL DEFAULT '[]'"))
-            if "avatar_url" not in cols:
-                conn.execute(text("ALTER TABLE profiles ADD COLUMN avatar_url VARCHAR(500)"))
             # Milyon ölçekli sorgu performansı için bileşik ve ikincil indeksler
             conn.execute(text("CREATE INDEX IF NOT EXISTS ix_profiles_type_hidden_created ON profiles (profile_type, is_hidden, created_at)"))
             conn.execute(text("CREATE INDEX IF NOT EXISTS ix_profiles_created_by ON profiles (created_by_id)"))
             conn.execute(text("CREATE INDEX IF NOT EXISTS ix_profiles_notable ON profiles (is_notable, is_hidden)"))
             conn.execute(text("CREATE INDEX IF NOT EXISTS ix_profiles_city_country ON profiles (city, country)"))
             conn.execute(text("CREATE INDEX IF NOT EXISTS ix_profiles_created_at ON profiles (created_at DESC)"))
-    if "connections" in insp.get_table_names():
+    if "connections" in tables:
         with engine.begin() as conn:
             conn.execute(text("CREATE INDEX IF NOT EXISTS ix_connections_src_tgt ON connections (source_id, target_id)"))
             conn.execute(text("CREATE INDEX IF NOT EXISTS ix_connections_tgt_src ON connections (target_id, source_id)"))
@@ -67,7 +69,7 @@ def _rebuild_graph_in_thread() -> None:
 async def lifespan(app: FastAPI):
     global _GRAPH_READY
     Base.metadata.create_all(bind=engine)
-    _ensure_sqlite_columns()
+    _ensure_db_indexes_and_columns()
     db = SessionLocal()
     try:
         seed_demo_data(db)

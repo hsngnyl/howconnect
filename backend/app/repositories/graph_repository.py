@@ -242,7 +242,7 @@ class NetworkXGraphRepository(GraphRepository):
 
         if self.graph.has_edge(connection.source_id, connection.target_id):
             existing = self.graph[connection.source_id][connection.target_id]
-            merged_platforms = list(dict.fromkeys(existing.get("platforms", []) + platforms))
+            merged_platforms = list(dict.fromkeys(list(existing.get("platforms", ())) + platforms))
             if base_strength < existing.get("base_strength", 0):
                 base_strength = existing["base_strength"]
                 rel_val = existing["relationship_type"]

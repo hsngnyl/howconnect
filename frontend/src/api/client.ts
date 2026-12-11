@@ -1,4 +1,8 @@
-const API_ORIGIN = (import.meta.env.VITE_API_BASE_URL || '').replace(/\/+$/, '');
+const API_ORIGIN = (
+  import.meta.env.VITE_API_URL ||
+  import.meta.env.VITE_API_BASE_URL ||
+  ''
+).replace(/\/+$/, '');
 export const API_BASE = `${API_ORIGIN}/api/v1`;
 
 function getToken(): string | null {
