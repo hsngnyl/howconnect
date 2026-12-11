@@ -303,7 +303,10 @@ def search_profiles(
     if q_clean and len(results) < 12:
         norm_q = _normalize_text(q_clean)
         q_tokens = [t for t in norm_q.split() if len(t) >= 2]
-        scored: list[tuple[float, str]] = []
+        q_chars = set(norm_q.replace(" ", ""))
+        min_chars = max(2, int(len(q_chars) * 0.65))
+        max_len = max(24, len(norm_q) * 3 + 8)
+        candidates: list[tuple[float, str, str, int]] = []
 
         if graph_repo.graph.number_of_nodes() > 0:
             g = graph_repo.graph
@@ -311,17 +314,30 @@ def search_profiles(
                 if nid == current_user.id or nid in seen_ids or attrs.get("is_hidden"):
                     continue
                 fname = attrs.get("full_name") or ""
-                s = _score_name_similarity(norm_q, q_tokens, fname, degree=g.degree(nid))
-                if s > 0:
-                    scored.append((s, nid))
+                if not fname:
+                    continue
+                norm_name = _normalize_text(fname)
+                if norm_q in norm_name:
+                    candidates.append((1.0, nid, fname, g.degree(nid)))
+                elif len(norm_name) <= max_len and q_chars:
+                    overlap = sum(1 for ch in q_chars if ch in norm_name)
+                    if overlap >= min_chars:
+                        pre = overlap / len(q_chars) - abs(len(norm_name) - len(norm_q)) * 0.01
+                        candidates.append((pre, nid, fname, g.degree(nid)))
         else:
             fallback_rows = db.query(Profile.id, Profile.full_name).filter(*base_filter).limit(1000).all()
             for pid, fname in fallback_rows:
-                if pid in seen_ids:
+                if pid in seen_ids or not fname:
                     continue
-                s = _score_name_similarity(norm_q, q_tokens, fname or "", degree=0)
-                if s > 0:
-                    scored.append((s, pid))
+                candidates.append((0.5, pid, fname, 0))
+
+        # Yalnızca en güçlü 400 ön-aday üzerinde SequenceMatcher çalıştır (<50 ms)
+        candidates.sort(key=lambda x: -x[0])
+        scored: list[tuple[float, str]] = []
+        for _, nid, fname, deg in candidates[:400]:
+            s = _score_name_similarity(norm_q, q_tokens, fname, degree=deg)
+            if s > 0:
+                scored.append((s, nid))
 
         if scored:
             scored.sort(key=lambda x: -x[0])
