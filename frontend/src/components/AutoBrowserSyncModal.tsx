@@ -667,6 +667,17 @@ export const AutoBrowserSyncModal: React.FC<AutoBrowserSyncModalProps> = ({
                 </div>
               )}
 
+              {state.status === 'FAILED' && (
+                <div className="flex flex-col items-center gap-2">
+                  <div className="w-12 h-12 rounded-full bg-rose-500/20 flex items-center justify-center">
+                    <XCircle className="w-7 h-7 text-rose-400" />
+                  </div>
+                  <div className="text-base font-bold text-rose-300">
+                    {platformName} Senkronizasyonu Başarısız Oldu
+                  </div>
+                </div>
+              )}
+
               <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 max-w-2xl mx-auto">
                 <div className="rounded-xl border border-slate-800 bg-slate-900 p-3">
                   <div className="text-[11px] text-slate-400">Bulunan Bağlantı</div>

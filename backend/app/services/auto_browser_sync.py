@@ -59,7 +59,7 @@ PLATFORM_CONFIG: dict[str, dict[str, Any]] = {
         "cookie_domain": "https://www.instagram.com",
         "auth_cookie": "sessionid",
         "default_rel": RelationshipType.FRIEND,
-        "login_block_paths": ["/accounts/login", "/challenge"],
+        "login_block_paths": ["/accounts/login", "/challenge", "/two_factor"],
     },
     "x": {
         "login_url": "https://x.com/i/flow/login",
@@ -67,7 +67,13 @@ PLATFORM_CONFIG: dict[str, dict[str, Any]] = {
         "cookie_domain": "https://x.com",
         "auth_cookie": "auth_token",
         "default_rel": RelationshipType.FOLLOWER,
-        "login_block_paths": ["/i/flow/login", "/login", "/account/access"],
+        "login_block_paths": [
+            "/i/flow/login",
+            "/login",
+            "/account/access",
+            "/account/login_challenge",
+            "/i/flow/consent_flow",
+        ],
     },
     "facebook": {
         "login_url": "https://www.facebook.com/login",
@@ -557,9 +563,16 @@ class AutoSyncSession:
                     if p is not None:
                         await p.fill(password, timeout=6000)
                         await asyncio.sleep(0.2)
-                        await p.press("Enter")
                     elif u is None:
                         raise RuntimeError("Görünür kullanıcı adı veya şifre alanı bulunamadı.")
+                    submit_btn = await self._find_first_visible(
+                        page,
+                        ['button[type="submit"]', 'div[role="button"]:has-text("Giriş")', 'div[role="button"]:has-text("Log in")'],
+                    )
+                    if submit_btn is not None:
+                        await submit_btn.click(timeout=6000)
+                    elif p is not None:
+                        await p.press("Enter")
                 elif self.platform == "facebook":
                     u = await self._find_first_visible(
                         page,
@@ -652,7 +665,8 @@ class AutoSyncSession:
             return False
         cfg = PLATFORM_CONFIG[self.platform]
         try:
-            cookies = await self._context.cookies(cfg["cookie_domain"])
+            # Alt/alternatif domainler (m.facebook.com, twitter.com vb.) dahil tüm context çerezlerini kontrol et
+            cookies = await self._context.cookies()
             has_cookie = any(c.get("name") == cfg["auth_cookie"] and c.get("value") for c in cookies)
             if not has_cookie:
                 return False
@@ -777,6 +791,10 @@ class AutoSyncSession:
                     self.status_message = "Kayıtlı oturum süresi dolduğu için arka plan güncellemesi atlandı."
                     return
                 self.saved_session_used = False
+                try:
+                    await self._context.clear_cookies()
+                except Exception:
+                    pass
                 self.status = "WAITING_LOGIN"
                 self.status_message = (
                     f"{self.platform.capitalize()} hesabınıza giriş yapın. "
@@ -1709,7 +1727,14 @@ class AutoSyncSession:
     async def _sync_facebook(self) -> None:
         page = self._page
         self.status_message = "Facebook arkadaş listeniz açılıyor..."
-        await page.goto("https://www.facebook.com/me/friends", wait_until="domcontentloaded", timeout=25000)
+        cookies = await self._context.cookies()
+        c_user = next((c.get("value") for c in cookies if c.get("name") == "c_user" and c.get("value")), "")
+        friends_url = (
+            f"https://www.facebook.com/profile.php?id={c_user}&sk=friends"
+            if c_user
+            else "https://www.facebook.com/me/friends"
+        )
+        await page.goto(friends_url, wait_until="domcontentloaded", timeout=25000)
         await asyncio.sleep(3.5)
 
         stale_rounds = 0
@@ -1721,16 +1746,34 @@ class AutoSyncSession:
                 """() => {
                     const out = [];
                     const root = document.querySelector('[role="main"]') || document.body;
-                    const skipRe = /\\/(friends|groups|watch|marketplace|notifications|messages|events|pages|gaming|bookmarks|settings)/i;
-                    const badNames = /^(arkadaş|friends|mutual|ortak|tüm|all|doğum|birthday|çalıştığı|mesaj|message|ekle|add|kaldır|remove|diğer|more)/i;
-                    root.querySelectorAll('a[role="link"]').forEach(a => {
-                        const href = (a.href || '').split('?')[0];
+                    const skipRe = /\\/(friends|groups|watch|marketplace|notifications|messages|events|pages|gaming|bookmarks|settings|stories|reel|photo|videos|help|policies)/i;
+                    const badNames = /^(arkadaş|friends|mutual|ortak|tüm|all|doğum|birthday|çalıştığı|mesaj|message|ekle|add|kaldır|remove|diğer|more|takip|follow|onayla|confirm|sil|delete)/i;
+                    root.querySelectorAll('a[role="link"], a[href*="facebook.com/"]').forEach(a => {
+                        const rawHref = a.href || '';
                         const text = (a.innerText || '').trim();
                         if (!text || text.length < 3 || text.length > 80 || text.includes('\\n')) return;
                         if (badNames.test(text)) return;
-                        if (!href.includes('facebook.com/') || skipRe.test(href)) return;
-                        const handle = (href.split('facebook.com/')[1] || '').replace(/\\/$/, '');
-                        if (!handle) return;
+                        if (!rawHref.includes('facebook.com/')) return;
+
+                        let cleanUrl = '';
+                        let handle = '';
+                        try {
+                            const u = new URL(rawHref);
+                            if (u.pathname === '/profile.php') {
+                                const pid = u.searchParams.get('id');
+                                if (!pid) return;
+                                cleanUrl = 'https://www.facebook.com/profile.php?id=' + pid;
+                                handle = 'fb_' + pid;
+                            } else {
+                                cleanUrl = u.origin + u.pathname;
+                                if (skipRe.test(u.pathname)) return;
+                                handle = u.pathname.replace(/^\\/+|\\/+$/g, '');
+                                if (!handle || handle.includes('/')) return;
+                            }
+                        } catch {
+                            return;
+                        }
+
                         let locText = '';
                         const card = a.closest('div[data-visualcompletion], div.x1iyjqo2, li, div');
                         if (card) {
@@ -1740,7 +1783,7 @@ class AutoSyncSession:
                         }
                         const imgEl = card ? card.querySelector('img[src*="fbcdn.net"], img') : a.querySelector('img');
                         const avatarUrl = imgEl && imgEl.src && imgEl.src.startsWith('http') ? imgEl.src : null;
-                        out.push({ full_name: text, handle, profile_url: href, avatar_url: avatarUrl, location_raw: locText });
+                        out.push({ full_name: text, handle, profile_url: cleanUrl, avatar_url: avatarUrl, location_raw: locText });
                     });
                     return out;
                 }"""
@@ -1948,26 +1991,89 @@ class AutoBrowserSyncManager:
         async with self._browser_lock:
             if self._browser and self._browser.is_connected():
                 return self._browser
+            import shutil
+            import sys
             from playwright.async_api import async_playwright
 
             if not self._pw:
                 self._pw = await async_playwright().start()
-            self._browser = await self._pw.chromium.launch(
-                headless=True,
-                args=[
-                    "--disable-blink-features=AutomationControlled",
-                    "--no-sandbox",
-                    "--disable-dev-shm-usage",
-                    "--disable-gpu",
-                    "--disable-extensions",
-                    "--disable-background-networking",
-                    "--disable-sync",
-                    "--metrics-recording-only",
-                    "--mute-audio",
-                    "--no-first-run",
-                ],
-            )
-            return self._browser
+
+            launch_args = [
+                "--disable-blink-features=AutomationControlled",
+                "--no-sandbox",
+                "--disable-dev-shm-usage",
+                "--disable-gpu",
+                "--disable-extensions",
+                "--disable-background-networking",
+                "--disable-sync",
+                "--metrics-recording-only",
+                "--mute-audio",
+                "--no-first-run",
+            ]
+
+            def _find_system_chromium() -> str | None:
+                env_path = os.getenv("PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH")
+                if env_path and Path(env_path).exists():
+                    return env_path
+                for cand in (
+                    "chromium",
+                    "chromium-browser",
+                    "google-chrome",
+                    "google-chrome-stable",
+                    "/usr/bin/chromium",
+                    "/usr/bin/chromium-browser",
+                    "/usr/bin/google-chrome",
+                ):
+                    resolved = shutil.which(cand) if "/" not in cand else (cand if Path(cand).exists() else None)
+                    if resolved:
+                        return resolved
+                return None
+
+            try:
+                self._browser = await self._pw.chromium.launch(headless=True, args=launch_args)
+                return self._browser
+            except Exception as first_exc:
+                err_msg = str(first_exc)
+                if "Executable doesn't exist" not in err_msg and "playwright install" not in err_msg:
+                    raise
+
+                sys_exec = _find_system_chromium()
+                if sys_exec:
+                    try:
+                        self._browser = await self._pw.chromium.launch(
+                            headless=True, executable_path=sys_exec, args=launch_args
+                        )
+                        return self._browser
+                    except Exception:
+                        pass
+
+                # Eksik Playwright Chromium binary'sini çalışma zamanında kurmayı dene
+                proc = await asyncio.create_subprocess_exec(
+                    sys.executable,
+                    "-m",
+                    "playwright",
+                    "install",
+                    "chromium",
+                    stdout=asyncio.subprocess.PIPE,
+                    stderr=asyncio.subprocess.PIPE,
+                )
+                _, stderr_b = await proc.communicate()
+                if proc.returncode == 0:
+                    try:
+                        self._browser = await self._pw.chromium.launch(headless=True, args=launch_args)
+                        return self._browser
+                    except Exception as retry_exc:
+                        raise RuntimeError(
+                            "Tarayıcı motoru indirildi ancak sistem kütüphanesi eksikliği nedeniyle başlatılamadı. "
+                            "Sunucuyu Docker (runtime: docker) ile dağıtın. Ayrıntı: "
+                            f"{retry_exc}"
+                        ) from retry_exc
+
+                stderr_txt = stderr_b.decode("utf-8", errors="ignore").strip()[:300]
+                raise RuntimeError(
+                    "Otomatik tarayıcı motoru (Chromium) kurulu değil ve otomatik indirilemedi. "
+                    f"Lütfen sunucuda 'playwright install --with-deps chromium' çalıştırın veya Docker kullanın. ({stderr_txt or err_msg})"
+                ) from first_exc
 
     async def shutdown(self) -> None:
         self._scheduler_running = False
