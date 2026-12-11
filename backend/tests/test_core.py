@@ -160,13 +160,12 @@ def test_masked_shadow_bridge_and_stats(client: TestClient):
         assert len(markus_list) >= 1
         paths_res = client.get(f"/api/v1/graph/paths/{markus_list[0]['id']}", headers=caner_headers).json()
         assert paths_res["reachable"] is True
-        # Ara düğümlerde SHADOW olan Zeynep veya Emre maskelenmiş olmalı
-        masked_found = any(
-            node.get("is_masked") is True and "Gizli Ara Kişi" in node["full_name"]
-            for p in paths_res["paths"]
-            for node in p["nodes"]
-        )
-        assert masked_found is True
+        # 2. ve 3. derece ara düğümler (örn. Zeynep) ismiyle görünür; yalnızca 4+ derece ara düğümler maskelenir
+        for p in paths_res["paths"]:
+            for idx, node in enumerate(p["nodes"]):
+                if idx <= 3:
+                    assert node.get("is_masked") is False
+                    assert "Gizli Ara Kişi" not in node["full_name"]
 
 
 def test_block_report_and_public_opt_out(client: TestClient):

@@ -53,10 +53,11 @@ def _hydrate_path(
             continue
         p_out = ProfileOut.model_validate(p)
         is_intermediate = 0 < idx < len(node_ids) - 1
-        # Doğrudan bağlantısı olmayan ara kişiler normal üyelere maskelenir
+        # 1., 2. ve 3. derece kişiler ismiyle görünür; yalnızca 4. derece ve ötesi ara kişiler normal üyelere maskelenir
         if (
             not viewer_is_admin
             and is_intermediate
+            and idx >= 4
             and nid not in direct_neighbors
             and nid != viewer_id
         ):
